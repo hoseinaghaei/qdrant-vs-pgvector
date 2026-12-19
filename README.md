@@ -94,6 +94,7 @@ $PG down
 docker-compose.qdrant.yml    Qdrant stack
 docker-compose.pgvector.yml  PostgreSQL + pgvector stack
 docker/                      bench image, shared bench service, Postgres init
+docs/                        study guides (synced from the shared Claude doc)
 scripts/                     download, subset creation, benchmark runner
 results/                     VectorDBBench result JSONs
 logs/                        run logs kept for the report
