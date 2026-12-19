@@ -1,9 +1,5 @@
 # Qdrant: From Basics to Internals — Study Guide
 
-> Synced from the Claude doc: https://claude.ai/artifact/P35pAenxkLYRLdMGbsyA6q
-> The doc is the working copy (edit and comment there); this file is re-exported into the repo after each round of changes.
-> Last sync: 2026-12-19.
-
 This guide takes Qdrant from its data model up to its storage engine. Its goal is to prepare part 2 of the presentation and to predict where Qdrant should beat or lose to pgvector in our benchmark.
 
 - **Sections 1–3** are the basics: what Qdrant is, how data is stored, and what approximate search means.
