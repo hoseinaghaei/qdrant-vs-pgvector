@@ -6,7 +6,7 @@ This guide takes Qdrant from its data model up to its storage engine. Its goal i
 - **Sections 4–8** are the internals: HNSW, filtering, segments and optimizers, advanced features, and distributed mode.
 - **Sections 9–12** turn that into practice: strong and weak cases, tuning knobs, hypotheses for our benchmark, and a slide plan.
 
-Comment anywhere a point is unclear, wrong for our use case, or worth a slide. Facts follow Qdrant 1.20, the version in our Docker setup.
+Comment anywhere a point is unclear, wrong for our use case, or worth a slide. Facts follow Qdrant 1.20.4 and pgvector 1.0.0 on PostgreSQL 18, the versions in our Docker setup.
 
 ## 1. What Qdrant is
 
@@ -143,7 +143,7 @@ The last failure has a precise threshold from percolation theory. In a random gr
 
 **Multitenancy** is a special case: marking a field `is_tenant` makes Qdrant store each tenant’s points together on disk and build per-tenant graph links, so one collection can serve thousands of customers.
 
-**pgvector’s equivalent:** the PostgreSQL planner chooses between the HNSW index (filtering after the walk) and a B-tree index plus exact sort. Since 0.8.0, `hnsw.iterative_scan` keeps walking the graph until enough rows pass the `WHERE` clause. That fixes too-few results, but the filter is still not part of the graph.
+**pgvector’s equivalent:** the PostgreSQL planner chooses between the HNSW index (filtering after the walk) and a B-tree index plus exact sort. Since pgvector 1.0.0, iterative index scans are on by default (`hnsw.iterative_scan = strict_order`): the HNSW scan keeps walking until enough rows pass the `WHERE` clause, up to `hnsw.max_scan_tuples` (20,000). That fixes too-few results, but the filter is still checked after each step rather than built into the graph, so selective filters cost extra graph steps.
 
 ## 6. Storage internals: segments, WAL and optimizers
 
@@ -289,7 +289,7 @@ The last three rows are pgvector’s strongest argument: vectors live next to th
 
 ## 10. Tuning cheat sheet
 
-Most Qdrant tuning is a trade between recall, latency, memory and build time; the table lists which knob moves which. Defaults are for v1.20.
+Most Qdrant tuning is a trade between recall, latency, memory and build time; the table lists which knob moves which. Defaults are for v1.20.4.
 
 | Knob | Where set | Default | Raise it to | Cost of raising it |
 | --- | --- | --- | --- | --- |
@@ -353,6 +353,10 @@ Qdrant documentation, checked against v1.20.0 for this guide:
 - [Hybrid queries](https://qdrant.tech/documentation/concepts/hybrid-queries/): prefetch, RRF and DBSF fusion, formula rescoring
 - [Distributed deployment](https://qdrant.tech/documentation/guides/distributed_deployment/): shards, replication, Raft, custom sharding
 - [Filtrable HNSW](https://qdrant.tech/articles/filtrable-hnsw/): the original filter-aware design and the percolation argument
+
+pgvector, checked against 1.0.0:
+
+- [pgvector changelog](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md): 1.0.0 (2026-12-08) enables iterative index scans by default and adds asynchronous I/O for indexes; defaults confirmed in our container (`hnsw.iterative_scan = strict_order`, `hnsw.max_scan_tuples = 20000`)
 
 Background references, not re-checked for this guide:
 

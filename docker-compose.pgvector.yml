@@ -5,7 +5,7 @@ name: bench-pgvector
 
 services:
   pgvector:
-    image: pgvector/pgvector:0.8.7-pg18
+    image: pgvector/pgvector:1.0.0-pg18
     ports:
       - "5432:5432"
     environment:

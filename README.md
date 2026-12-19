@@ -21,8 +21,8 @@ The goal is to measure how each one scales from 1K to ~1M vectors (linear or wor
 
 | File | What it runs |
 |---|---|
-| `docker-compose.qdrant.yml` | `qdrant/qdrant:v1.20.0` plus the `bench` client |
-| `docker-compose.pgvector.yml` | `pgvector/pgvector:0.8.7-pg18` (PostgreSQL 18) plus the `bench` client |
+| `docker-compose.qdrant.yml` | `qdrant/qdrant:v1.20.4` plus the `bench` client |
+| `docker-compose.pgvector.yml` | `pgvector/pgvector:1.0.0-pg18` (PostgreSQL 18) plus the `bench` client |
 | `docker/bench.yml` | Shared `bench` service, extended by both compose files |
 | `docker/bench/Dockerfile` | Python 3.12 image with VectorDBBench and the data-preparation tools |
 | `docker/pgvector/init.sql` | Runs `CREATE EXTENSION vector` on first start |
@@ -60,26 +60,26 @@ The goal is to measure how each one scales from 1K to ~1M vectors (linear or wor
 ## Reproduce
 
 ```bash
-# Short aliases for the two stacks
-QD="docker compose -f docker-compose.qdrant.yml"
-PG="docker compose -f docker-compose.pgvector.yml"
+# Short aliases for the two stacks (bash and zsh)
+alias qd="docker compose -f docker-compose.qdrant.yml"
+alias pg="docker compose -f docker-compose.pgvector.yml"
 
 # 1. Build the benchmark image
-$QD build bench
+qd build bench
 
 # 2. Download the raw dataset (~5.1 GB) and build the subsets + ground truth (~2 min on an M1)
-$QD run --rm --no-deps bench python scripts/download_dataset.py
-$QD run --rm --no-deps bench python scripts/make_subsets.py
+qd run --rm --no-deps bench python scripts/download_dataset.py
+qd run --rm --no-deps bench python scripts/make_subsets.py
 
 # 3. Benchmark Qdrant (sizes: 1k | 10k | 100k | 1m)
-$QD up -d qdrant
-$QD run --rm bench scripts/run_vdbb.sh qdrant 1k
-$QD down
+qd up -d --wait qdrant
+qd run --rm bench scripts/run_vdbb.sh qdrant 1k
+qd down
 
 # 4. Benchmark pgvector
-$PG up -d pgvector
-$PG run --rm bench scripts/run_vdbb.sh pgvector 1k
-$PG down
+pg up -d --wait pgvector
+pg run --rm bench scripts/run_vdbb.sh pgvector 1k
+pg down
 
 # Wipe the database volumes as well: add -v to `down`
 ```
