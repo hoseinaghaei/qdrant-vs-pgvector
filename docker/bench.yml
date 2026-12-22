@@ -9,6 +9,8 @@ services:
     working_dir: /work
     volumes:
       - ..:/work
+      # Docker API: DB container memory stats and restarts between builds (scripts/bench.py).
+      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       DATASET_LOCAL_DIR: /work/datasets
       RESULTS_LOCAL_DIR: /work/results

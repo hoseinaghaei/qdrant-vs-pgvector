@@ -11,11 +11,67 @@ The goal is to measure how each one scales from 1K to ~1M vectors (linear or wor
 
 ## Benchmark method
 
-- **Tool:** [VectorDBBench](https://github.com/zilliztech/VectorDBBench) 2.0.0, an open-source benchmark that supports both a local Qdrant and pgvector. Results are cross-checked with [qdrant/vector-db-benchmark](https://github.com/qdrant/vector-db-benchmark).
-- **Dataset:** [DBpedia entities × OpenAI `text-embedding-ada-002`](https://huggingface.co/datasets/KShivendu/dbpedia-entities-openai-1M): 1536 dimensions, cosine distance, real embeddings (nothing generated). We use Qdrant's packaged copy: <https://storage.googleapis.com/ann-filtered-benchmark/datasets/dbpedia_openai_1M.tgz> (975,000 vectors plus 5,000 separate test queries).
-- **Repetitions:** each query/update workload runs 6 times. The first run fills the caches and is discarded, and the remaining 5 are averaged.
-- **Metrics:** QPS, recall@100, p50/p95/p99 latency, load time and index build time.
-- **Same index settings for both engines:** HNSW with `m=16`, `ef_construction=200` and `ef_search=128` (override with the `HNSW_M`, `HNSW_EF_CONSTRUCTION` and `HNSW_EF_SEARCH` environment variables).
+- **Tools:**
+  - `scripts/bench.py`, our main benchmark. It follows [VectorDBBench](https://github.com/zilliztech/VectorDBBench) 2.0.0's flow and client settings, and adds the measurements VectorDBBench doesn't have (see below).
+  - VectorDBBench itself (`scripts/run_vdbb.sh`), kept as a standard cross-check for unfiltered search.
+- **Dataset:** [DBpedia entities × OpenAI `text-embedding-ada-002`](https://huggingface.co/datasets/KShivendu/dbpedia-entities-openai-1M): 1536 dimensions, cosine distance, real embeddings. We use Qdrant's packaged copy: <https://storage.googleapis.com/ann-filtered-benchmark/datasets/dbpedia_openai_1M.tgz> (975,000 vectors plus 5,000 separate test queries).
+- **Filter field:** the dataset has no metadata, so `scripts/make_filters.py` adds an integer `label` (0–99, exactly 1% of rows per value, seeded). The filter `label < p` therefore matches exactly p% of the rows (we test 1, 10, 50 and 90%). Only this field is generated; the vectors are real. VectorDBBench and Qdrant's filtered benchmark build their filter cases the same way.
+- **Repetitions:**
+  - Every build (upload plus index) is repeated, and the first build is dropped as a warm-up: 6 builds at 1K and 10K, 3 at 100K and 2 at 1M, because one build of all four cases takes about an hour at 100K and several hours at 1M.
+  - Inside each build, every query set runs 6 times. The first run is dropped and the other 5 are averaged.
+
+### Flow (same as VectorDBBench)
+
+For each case, each build goes through these steps in order:
+
+1. Restart the DB container, so every build starts with empty caches.
+2. Drop the collection or table.
+3. Upload in batches of 100 points:
+   - Qdrant: REST, 4 threads, indexing switched off during the upload.
+   - pgvector: one connection, `COPY BINARY`, vectors stored inline with `STORAGE PLAIN`.
+4. Build the payload index, if the case has one.
+5. Build the HNSW index and wait until it is finished. For Qdrant, that means all points are in indexed segments and the optimizers are idle.
+6. Settle (pgvector: `VACUUM (ANALYZE)`, `CHECKPOINT`, autovacuum off for the table), then verify readiness.
+7. Concurrent search: 1, 5, 10 and 20 clients, 30 s each.
+8. Serial search: each of the 5 query sets (unfiltered, then `label` < 1/10/50/90%) runs 6 times.
+
+### Cases
+
+| Case | Qdrant | pgvector |
+|---|---|---|
+| `full` | float32 vectors, no payload index | `vector` HNSW, no btree on `label` |
+| `full_pidx` | + integer payload index on `label`, created **before** the HNSW build so the graph gets Qdrant's filter-aware extra links | + btree on `label` |
+| `sq_pidx` | + int8 scalar quantization, `rescore=true`, `oversampling=3` | + HNSW on `embedding::halfvec`, fetch 3×k candidates, rerank by full-precision cosine |
+| `bq_pidx` | + binary quantization, `rescore=true`, `oversampling=3` | + HNSW on `binary_quantize(embedding)::bit`, fetch 3×k candidates, rerank by full-precision cosine |
+
+### Settings shared by every case and both engines
+
+- **HNSW:** `m=16`, `ef_construction=200`, `ef_search=128`, `k=100`. Override with `HNSW_M`, `HNSW_EF_CONSTRUCTION`, `HNSW_EF_SEARCH` and `OVERSAMPLING`.
+- **Quantized cases:** oversampling 3×, the starting point Qdrant's docs suggest for rescoring. Both engines fetch 300 candidates from the quantized index and rerank them with the original float32 vectors. pgvector gets 300 candidates out of an `ef_search=128` index through its iterative scan.
+- **Readiness before searching:**
+  - Qdrant: searches start only after every point is in an HNSW-indexed segment and the optimizers are idle (`green`, `indexed_vectors_count = points_count`, confirmed 3 polls in a row). Nothing is left in unindexed appendable segments.
+  - pgvector: `CREATE INDEX` is synchronous. After it we run `VACUUM (ANALYZE)` and `CHECKPOINT`, then turn autovacuum off for the table so it can't start during the query runs.
+  - Both: readiness is checked again and saved with every build (`ready`, `ready_after_concurrent`). A build that isn't fully indexed fails instead of being measured.
+- **Memory:** 4 GB and 4 CPUs per database container.
+- **Storage:**
+  - Vectors and indexes are persisted on disk in a named Docker volume and held in RAM only as an evictable cache.
+  - PostgreSQL caches them in `shared_buffers` and the OS page cache.
+  - Qdrant uses the `cached` memory tier (OS page cache), set explicitly on every component: original vectors, HNSW graph, quantized vectors and payload index.
+  - Neither engine pins anything in RAM; under the 4 GB limit both evict.
+  - Qdrant's `cold` tier reads through a slower path. In a 100K probe it took 506 s to build instead of 298 s, and queries went from 6.5 ms to 9.8 ms. So `cold` is not the equivalent of how PostgreSQL stores data.
+- **pgvector:** `hnsw.iterative_scan = relaxed_order`, the VectorDBBench default.
+
+### Metrics
+
+- **Load:**
+  - upload time, payload index build time and HNSW build time
+  - on-disk size: vectors, HNSW index, payload index, quantized vectors and WAL
+- **Search:**
+  - recall@10 and recall@100
+  - avg, p50, p75, p95 and p99 latency, and serial QPS
+  - QPS and latency at each concurrency level
+- **Memory:** DB container memory, as `docker stats` reports it (anon, file cache and shared memory included), sampled every 0.5 s. We report the peak for each phase: upload, payload index, index build and each query set.
+- **Query plans:** for pgvector, the access path the planner chose (`hnsw`, `btree` or `seqscan`). On small tables Postgres often skips the HNSW index and does an exact scan.
 
 ## Docker setup
 
@@ -28,19 +84,20 @@ The goal is to measure how each one scales from 1K to ~1M vectors (linear or wor
 | `docker/pgvector/init.sql` | Runs `CREATE EXTENSION vector` on first start |
 
 **Resource limits**
-- The database containers are limited equally: `DB_CPUS=4` and `DB_MEMORY=8g` by default.
+- The database containers are limited equally: `DB_CPUS=4` and `DB_MEMORY=4g` by default.
 - The benchmark client gets `BENCH_CPUS=4` and `BENCH_MEMORY=4g`.
 - Every limit can be overridden with an environment variable or a `.env` file.
+- The `bench` container mounts the Docker socket. It uses it to read the DB container's memory and to restart the DB between builds. The Qdrant stack also mounts Qdrant's storage volume read-only, to measure index sizes.
 
 **Running**
 - Run one database stack at a time, so the two never compete for the machine.
 - Database storage lives in named Docker volumes (`qdrant_storage`, `pgvector_data`).
 - The repository is mounted at `/work` in the `bench` container, so datasets, results and logs end up in this folder.
 
-**PostgreSQL tuning for the 8 GB limit** (set in `docker-compose.pgvector.yml`)
-- `shared_buffers=2GB`
-- `effective_cache_size=6GB`
-- `maintenance_work_mem=2GB`, so HNSW index builds stay in memory
+**PostgreSQL tuning for the 4 GB limit** (set in `docker-compose.pgvector.yml`)
+- `shared_buffers=1GB`, the usual 25% of RAM
+- `effective_cache_size=3GB`
+- `maintenance_work_mem=1GB`. At 1M the HNSW graph no longer fits, and pgvector builds the rest on disk.
 - 3 parallel maintenance workers
 
 ## Dataset subsets
@@ -67,16 +124,26 @@ alias pg="docker compose -f docker-compose.pgvector.yml"
 # 1. Build the benchmark image
 qd build bench
 
-# 2. Download the raw dataset (~5.1 GB) and build the subsets + ground truth (~2 min on an M1)
+# 2. Download the raw dataset (~5.1 GB), build the subsets + ground truth (~2 min on an M1),
+#    then add the label field and the filtered ground truth (~2 min)
 qd run --rm --no-deps bench python scripts/download_dataset.py
 qd run --rm --no-deps bench python scripts/make_subsets.py
+qd run --rm --no-deps bench python scripts/make_filters.py
 
-# 3. Benchmark Qdrant (sizes: 1k | 10k | 100k | 1m)
+# 3. Full benchmark: all sizes, both engines, one stack at a time; resumable.
+#    Writes results/bench/<engine>/<size>/<case>_b<N>.json, then summary.md + charts/
+scripts/run_all.sh                 # or e.g. scripts/run_all.sh 1k 10k
+
+# One engine / size / case by hand:
+qd up -d --wait qdrant
+qd run --rm bench python scripts/bench.py qdrant 10k --cases full_pidx --builds 2
+qd down
+
+# VectorDBBench cross-check (unfiltered):
 qd up -d --wait qdrant
 qd run --rm bench scripts/run_vdbb.sh qdrant 1k
 qd down
 
-# 4. Benchmark pgvector
 pg up -d --wait pgvector
 pg run --rm bench scripts/run_vdbb.sh pgvector 1k
 pg down
@@ -84,8 +151,8 @@ pg down
 # Wipe the database volumes as well: add -v to `down`
 ```
 
-- **Arguments:** anything after the size is passed straight to VectorDBBench, e.g. `--num-concurrency 1,5,10 --concurrency-duration 30`.
-- **Results:** each run writes a JSON file to `results/<Engine>/`.
+- **`run_vdbb.sh` arguments:** anything after the size is passed straight to VectorDBBench, e.g. `--num-concurrency 1,5,10 --concurrency-duration 30`. VectorDBBench writes its results to `results/<Engine>/`.
+- **Summary only:** `qd run --rm --no-deps bench python scripts/summarize.py` rebuilds `results/bench/summary.md`, the CSVs and the charts from the JSON files.
 - **Git:** `datasets/` is git-ignored because it is several GB and fully re-creatable with step 2.
 
 ## Repository layout
@@ -95,8 +162,9 @@ docker-compose.qdrant.yml    Qdrant stack
 docker-compose.pgvector.yml  PostgreSQL + pgvector stack
 docker/                      bench image, shared bench service, Postgres init
 docs/                        study guides (synced from the shared Claude doc)
-scripts/                     download, subset creation, benchmark runner
-results/                     VectorDBBench result JSONs
+scripts/                     download, subsets, filters, bench.py, summarize.py, runners
+results/bench/               our benchmark: per-build JSONs, summary.md, CSVs, charts/
+results/<Engine>/            VectorDBBench result JSONs
 logs/                        run logs kept for the report
 datasets/                    raw data and generated subsets (git-ignored)
 ```

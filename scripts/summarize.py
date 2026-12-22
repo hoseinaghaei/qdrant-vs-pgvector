@@ -1,0 +1,293 @@
+"""Aggregate results/bench/**.json into tables and charts.
+
+Repetition rule (course spec): the first build of every (engine, size, case)
+is a warm-up and dropped, and inside each build the first serial run of every
+query set is dropped; everything else is averaged (mean, plus std over runs).
+
+Output: results/bench/summary.md, summary_{build,query,conc}.csv, charts/*.png
+"""
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+import pandas as pd
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+RES = ROOT / "results" / "bench"
+CHARTS = RES / "charts"
+SIZES = {"1k": 1_000, "10k": 10_000, "100k": 100_000, "1m": 975_000}
+ENGINES = ("qdrant", "pgvector")
+CASES = ("full", "full_pidx", "sq_pidx", "bq_pidx")
+CASE_LABEL = {"full": "no quantization, no payload index", "full_pidx": "no quantization + payload index",
+              "sq_pidx": "scalar quantization + payload index", "bq_pidx": "binary quantization + payload index"}
+QSETS = ("unfiltered", "label_lt1", "label_lt10", "label_lt50", "label_lt90")
+LAT = ("avg_ms", "p50_ms", "p75_ms", "p95_ms", "p99_ms")
+MEM_PHASES = ("upload", "payload_index", "index_build", "query_concurrent", "query_unfiltered")
+
+# Reference categorical palette, slots 1-2 (validated pair); text in neutral ink.
+COLOR = {"qdrant": "#2a78d6", "pgvector": "#eb6834"}
+INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
+
+
+def load():
+    runs = defaultdict(list)
+    for f in RES.glob("*/*/*.json"):
+        r = json.loads(f.read_text())
+        runs[(r["engine"], r["size"], r["case"])].append(r)
+    # Drop the warm-up build when there is more than one.
+    return {k: sorted(v, key=lambda r: r["build"])[1:] or v for k, v in runs.items()}
+
+
+def mean(xs):
+    xs = [x for x in xs if x is not None]
+    return float(np.mean(xs)) if xs else np.nan
+
+
+def tables(data):
+    build, query, conc = [], [], []
+    for (eng, size, case), builds in sorted(data.items()):
+        key = {"engine": eng, "size": size, "n": SIZES[size], "case": case, "builds_kept": len(builds)}
+        row = key | {m: mean([b.get(m) for b in builds])
+                     for m in ("upload_s", "payload_index_s", "index_build_s", "settle_s", "load_s")}
+        row["fully_indexed_all"] = all(b.get("ready", {}).get("fully_indexed") for b in builds)
+        for part in ("vectors_mb", "vector_index_mb", "payload_index_mb", "quantized_mb", "wal_mb", "total_mb"):
+            row[f"disk_{part}"] = mean([b["disk"].get(part) for b in builds])
+        for ph in MEM_PHASES:
+            row[f"mem_{ph}_peak_mb"] = mean([b["memory"].get(ph, {}).get("used_peak_mb") for b in builds])
+        build.append(row)
+
+        for qs in QSETS:
+            rs = [r for b in builds for r in (b["serial"][qs][1:] or b["serial"][qs])]
+            q = key | {"query_set": qs, "runs_kept": len(rs)}
+            for m in ("recall_at_10", "recall_at_100", "qps", *LAT):
+                vals = [r[m] for r in rs]
+                q[m], q[f"{m}_std"] = float(np.mean(vals)), float(np.std(vals))
+            plans = [b["plans"][qs] for b in builds if b["plans"].get(qs)]
+            q["pg_access_path"] = plans[0]["access"] if plans else ""
+            query.append(q)
+
+        levels = defaultdict(list)
+        for b in builds:
+            for c in b["concurrent"]:
+                levels[c["concurrency"]].append(c)
+        for n, cs in sorted(levels.items()):
+            conc.append(key | {"concurrency": n, "qps": mean([c["qps"] for c in cs])}
+                        | {m: mean([c[m] for c in cs]) for m in LAT})
+    return pd.DataFrame(build), pd.DataFrame(query), pd.DataFrame(conc)
+
+
+def growth_exponent(df, col):
+    """Slope of log(metric) vs log(n): ~1 linear, <1 sub-linear, >1 super-linear."""
+    df = df[df["n"] >= 10_000].dropna(subset=[col])
+    if len(df) < 2 or (df[col] <= 0).any():
+        return np.nan
+    return float(np.polyfit(np.log(df["n"]), np.log(df[col]), 1)[0])
+
+
+# ---------------------------------------------------------------- charts
+
+def style(ax, title, ylabel, logx=True, logy=False):
+    ax.set_facecolor(SURFACE)
+    ax.set_title(title, color=INK, fontsize=10, loc="left")
+    ax.set_ylabel(ylabel, color=INK2, fontsize=9)
+    if logx:
+        ax.set_xscale("log")
+        ax.set_xticks(list(SIZES.values()), list(SIZES))
+        ax.minorticks_off()
+    if logy:
+        ax.set_yscale("log")
+    ax.grid(True, color=GRID, linewidth=0.8)
+    ax.tick_params(colors=INK2, labelsize=8)
+    for s in ax.spines.values():
+        s.set_visible(False)
+
+
+def line(ax, df, x, y, eng, label=True):
+    d = df[df.engine == eng].sort_values(x)
+    if d.empty:
+        return
+    ax.plot(d[x], d[y], color=COLOR[eng], linewidth=2, marker="o", markersize=5,
+            markeredgecolor=SURFACE, markeredgewidth=2, label=eng if label else None)
+
+
+def figure(nrows, ncols, title, w=4.2, h=3.0):
+    fig, axes = plt.subplots(nrows, ncols, figsize=(w * ncols, h * nrows + 0.6), squeeze=False,
+                             facecolor=SURFACE)
+    fig.suptitle(title, color=INK, fontsize=12, x=0.01, ha="left")
+    return fig, axes
+
+
+def save(fig, axes, name):
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="upper right", frameon=False, fontsize=9, ncols=2)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(CHARTS / name, dpi=150, facecolor=SURFACE)
+    plt.close(fig)
+
+
+def charts(build, query, conc):
+    CHARTS.mkdir(parents=True, exist_ok=True)
+    cases = [c for c in CASES if c in set(build.case)]
+
+    # Load phases vs size.
+    fig, axes = figure(1, 3, "Load phases vs dataset size (no quantization + payload index)")
+    b = build[build.case == "full_pidx"]
+    for ax, (col, t) in zip(axes[0], (("upload_s", "Upload"), ("payload_index_s", "Payload index build"),
+                                      ("index_build_s", "HNSW index build"))):
+        style(ax, t, "seconds (log)", logy=True)
+        for e in ENGINES:
+            line(ax, b, "n", col, e)
+    save(fig, axes, "load_phases.png")
+
+    # Index build per case.
+    fig, axes = figure(1, len(cases), "HNSW index build time by case")
+    for ax, c in zip(axes[0], cases):
+        style(ax, CASE_LABEL[c], "seconds (log)", logy=True)
+        for e in ENGINES:
+            line(ax, build[build.case == c], "n", "index_build_s", e)
+    save(fig, axes, "index_build_by_case.png")
+
+    # Unfiltered latency percentiles and recall per case.
+    for metric, label, logy in (("avg_ms", "average latency, ms", True), ("p99_ms", "p99 latency, ms", True),
+                                ("recall_at_100", "recall@100", False), ("qps", "serial QPS", True)):
+        fig, axes = figure(1, len(cases), f"Unfiltered search: {label} vs dataset size")
+        for ax, c in zip(axes[0], cases):
+            style(ax, CASE_LABEL[c], label, logy=logy)
+            for e in ENGINES:
+                line(ax, query[(query.case == c) & (query.query_set == "unfiltered")], "n", metric, e)
+        save(fig, axes, f"unfiltered_{metric}.png")
+
+    # All latency percentiles, unfiltered, no quantization.
+    fig, axes = figure(1, len(LAT), "Unfiltered latency percentiles (no quantization + payload index)", w=3.4)
+    q = query[(query.case == "full_pidx") & (query.query_set == "unfiltered")]
+    for ax, m in zip(axes[0], LAT):
+        style(ax, m.replace("_ms", ""), "ms (log)", logy=True)
+        for e in ENGINES:
+            line(ax, q, "n", m, e)
+    save(fig, axes, "latency_percentiles.png")
+
+    # Filtered search: latency and recall vs selectivity, with / without payload index.
+    f = query[query.query_set != "unfiltered"].copy()
+    f["pct"] = f.query_set.str.replace("label_lt", "").astype(int)
+    sizes = [s for s in SIZES if s in set(f["size"])]
+    for metric, label, logy in (("avg_ms", "average latency, ms", True), ("p99_ms", "p99 latency, ms", True),
+                                ("recall_at_100", "recall@100", False)):
+        fig, axes = figure(len(sizes), 2, f"Filtered search: {label} vs % of rows matching the filter")
+        for r, s in enumerate(sizes):
+            for col, c in enumerate(("full", "full_pidx")):
+                ax = axes[r][col]
+                style(ax, f"{s} · {'with' if c == 'full_pidx' else 'without'} payload index", label,
+                      logx=False, logy=logy)
+                ax.set_xscale("log")
+                ax.set_xticks([1, 10, 50, 90], ["1%", "10%", "50%", "90%"])
+                ax.minorticks_off()
+                for e in ENGINES:
+                    line(ax, f[(f["size"] == s) & (f.case == c)], "pct", metric, e)
+        save(fig, axes, f"filtered_{metric}.png")
+
+    # Memory per phase.
+    fig, axes = figure(1, len(MEM_PHASES), "DB container memory, peak per phase (limit 4 GB)", w=3.4)
+    for ax, ph in zip(axes[0], MEM_PHASES):
+        style(ax, ph.replace("_", " "), "MB")
+        ax.axhline(4096, color=INK2, linewidth=1, linestyle=(0, (4, 3)))
+        for e in ENGINES:
+            line(ax, b, "n", f"mem_{ph}_peak_mb", e)
+    save(fig, axes, "memory_phases.png")
+
+    # Disk footprint per case.
+    fig, axes = figure(1, len(cases), "On-disk size (total) by case")
+    for ax, c in zip(axes[0], cases):
+        style(ax, CASE_LABEL[c], "MB (log)", logy=True)
+        for e in ENGINES:
+            line(ax, build[build.case == c], "n", "disk_total_mb", e)
+    save(fig, axes, "disk_total.png")
+
+    # Throughput vs concurrency.
+    sizes = [s for s in SIZES if s in set(conc["size"])]
+    fig, axes = figure(len(cases), len(sizes), "Throughput vs concurrent clients", w=3.4, h=2.6)
+    for r, c in enumerate(cases):
+        for col, s in enumerate(sizes):
+            ax = axes[r][col]
+            style(ax, f"{s} · {c}", "QPS", logx=False)
+            for e in ENGINES:
+                line(ax, conc[(conc.case == c) & (conc["size"] == s)], "concurrency", "qps", e)
+    save(fig, axes, "qps_concurrency.png")
+
+
+# ---------------------------------------------------------------- markdown
+
+def fmt(v, nd=2):
+    return "–" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:,.{nd}f}"
+
+
+def markdown(build, query, conc):
+    out = ["# Benchmark summary", "",
+           "Generated by `scripts/summarize.py`. First build and first query run of every set dropped; "
+           "the rest averaged. Latencies in ms, times in s, sizes in MB.", ""]
+
+    out += ["## Growth with dataset size (log-log slope, 10K → 1M)", "",
+            "≈1 means linear growth, <1 sub-linear, >1 super-linear.", "",
+            "| Engine | Case | Upload | HNSW build | Avg latency (unfiltered) | p99 latency (unfiltered) |",
+            "|---|---|---|---|---|---|"]
+    for e in ENGINES:
+        for c in CASES:
+            b, q = build[(build.engine == e) & (build.case == c)], query[
+                (query.engine == e) & (query.case == c) & (query.query_set == "unfiltered")]
+            if b.empty:
+                continue
+            out.append(f"| {e} | {c} | {fmt(growth_exponent(b, 'upload_s'))} | "
+                       f"{fmt(growth_exponent(b, 'index_build_s'))} | {fmt(growth_exponent(q, 'avg_ms'))} | "
+                       f"{fmt(growth_exponent(q, 'p99_ms'))} |")
+    out.append("")
+
+    for s in SIZES:
+        b = build[build["size"] == s]
+        if b.empty:
+            continue
+        out += [f"## {s} ({SIZES[s]:,} vectors)", "", "### Load, disk and memory", "",
+                "| Engine | Case | Builds | Upload s | Payload idx s | HNSW build s | Total load s | Payload idx MB "
+                "| HNSW idx MB | Quantized MB | Disk total MB | Mem peak upload | Mem peak build | Mem peak query |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for _, r in b.sort_values(["case", "engine"]).iterrows():
+            out.append(f"| {r.engine} | {r.case} | {r.builds_kept} | {fmt(r.upload_s)} | {fmt(r.payload_index_s)} | "
+                       f"{fmt(r.index_build_s)} | {fmt(r.load_s)} | {fmt(r.disk_payload_index_mb)} | "
+                       f"{fmt(r.disk_vector_index_mb)} | {fmt(r.disk_quantized_mb)} | {fmt(r.disk_total_mb)} | "
+                       f"{fmt(r.mem_upload_peak_mb, 0)} | {fmt(r.mem_index_build_peak_mb, 0)} | "
+                       f"{fmt(r.mem_query_unfiltered_peak_mb, 0)} |")
+        out += ["", "### Serial search (k = 100)", "",
+                "| Engine | Case | Query set | Recall@10 | Recall@100 | Avg | p50 | p75 | p95 | p99 | QPS | pg plan |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        q = query[query["size"] == s]
+        for _, r in q.sort_values(["case", "query_set", "engine"]).iterrows():
+            out.append(f"| {r.engine} | {r.case} | {r.query_set} | {fmt(r.recall_at_10, 4)} | "
+                       f"{fmt(r.recall_at_100, 4)} | {fmt(r.avg_ms)} | {fmt(r.p50_ms)} | {fmt(r.p75_ms)} | "
+                       f"{fmt(r.p95_ms)} | {fmt(r.p99_ms)} | {fmt(r.qps, 0)} | {r.pg_access_path} |")
+        out += ["", "### Concurrent search (unfiltered, 30 s per level)", "",
+                "| Engine | Case | Clients | QPS | Avg | p95 | p99 |", "|---|---|---|---|---|---|---|"]
+        c = conc[conc["size"] == s]
+        for _, r in c.sort_values(["case", "engine", "concurrency"]).iterrows():
+            out.append(f"| {r.engine} | {r.case} | {r.concurrency} | {fmt(r.qps, 0)} | {fmt(r.avg_ms)} | "
+                       f"{fmt(r.p95_ms)} | {fmt(r.p99_ms)} |")
+        out.append("")
+    out += ["## Charts", ""] + [f"![{p.stem}](charts/{p.name})" for p in sorted(CHARTS.glob("*.png"))]
+    (RES / "summary.md").write_text("\n".join(out) + "\n")
+
+
+def main():
+    build, query, conc = tables(load())
+    build.to_csv(RES / "summary_build.csv", index=False)
+    query.to_csv(RES / "summary_query.csv", index=False)
+    conc.to_csv(RES / "summary_conc.csv", index=False)
+    charts(build, query, conc)
+    markdown(build, query, conc)
+    print(f"{len(build)} build rows, {len(query)} query rows -> {RES / 'summary.md'}")
+
+
+if __name__ == "__main__":
+    main()

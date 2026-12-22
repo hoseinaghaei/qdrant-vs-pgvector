@@ -12,15 +12,15 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: vectordb
-    # Sized for the 8 GB container limit; maintenance_work_mem lets HNSW builds stay in memory.
+    # Sized for the 4 GB container limit (shared_buffers = 25% of RAM, the usual PostgreSQL rule).
     command:
       - postgres
       - -c
-      - shared_buffers=2GB
+      - shared_buffers=1GB
       - -c
-      - effective_cache_size=6GB
+      - effective_cache_size=3GB
       - -c
-      - maintenance_work_mem=2GB
+      - maintenance_work_mem=1GB
       - -c
       - max_parallel_maintenance_workers=3
       - -c
@@ -42,7 +42,7 @@ services:
       resources:
         limits:
           cpus: "${DB_CPUS:-4}"
-          memory: ${DB_MEMORY:-8g}
+          memory: ${DB_MEMORY:-4g}
 
   bench:
     extends:
@@ -53,6 +53,8 @@ services:
       PG_USER: postgres
       PG_PASSWORD: postgres
       PG_DB: vectordb
+      DB_COMPOSE_PROJECT: bench-pgvector
+      DB_SERVICE: pgvector
     depends_on:
       pgvector:
         condition: service_healthy

@@ -1,0 +1,551 @@
+"""Qdrant vs pgvector benchmark on the DBpedia-OpenAI subsets.
+
+Follows VectorDBBench's performance-case flow (drop old -> load -> optimize ->
+concurrent search -> serial search) and its client settings (insert batches of
+100, Qdrant over REST with 4 insert threads, pgvector COPY BINARY on one
+connection with STORAGE PLAIN and hnsw.iterative_scan = relaxed_order, recall
+= hits / k). On top of VectorDBBench it measures:
+
+- upload and index build separately (Qdrant indexing stays off during upload),
+- payload (label) filters at 1/10/50/90% selectivity, with and without a
+  payload index, and the payload index build time and size,
+- avg/p50/p75/p95/p99 latency, every query set run RUNS times (first dropped),
+- quantization with oversampling + rescoring (Qdrant) / reranking (pgvector),
+- DB container memory per phase (Docker API) and on-disk sizes.
+
+Every case uses the same HNSW parameters (m, ef_construct, ef_search), the
+same memory limit (DB_MEMORY, 4 GB) and the same storage model for vectors and
+indexes: persisted on disk in a named Docker volume and held in RAM only as an
+evictable cache. PostgreSQL does this for its heap and index files
+(shared_buffers + OS page cache); in Qdrant this is the "cached" memory tier
+(OS page cache), set explicitly on every component (original vectors, HNSW
+graph, quantized vectors, payload index). Nothing is pinned in RAM.
+(The "cold" tier reads through a slower path: 100K build 506 s vs 298 s and
+6.5 -> 9.8 ms per query in our probe, so it is not the PostgreSQL equivalent.)
+
+usage: python scripts/bench.py <qdrant|pgvector> <1k|10k|100k|1m>
+           [--cases full,full_pidx,sq_pidx,bq_pidx] [--builds 6] [--runs 6]
+"""
+import argparse
+import http.client
+import json
+import multiprocessing as mp
+import os
+import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import quote
+
+import numpy as np
+import pyarrow.parquet as pq
+
+ROOT = Path(__file__).resolve().parent.parent
+DIM = 1536
+K = 100
+M = int(os.environ.get("HNSW_M", 16))
+EF_CONSTRUCTION = int(os.environ.get("HNSW_EF_CONSTRUCTION", 200))
+EF_SEARCH = int(os.environ.get("HNSW_EF_SEARCH", 128))
+OVERSAMPLING = float(os.environ.get("OVERSAMPLING", 3.0))  # Qdrant docs: 3x + rescoring as a starting point
+BATCH = 100                 # VectorDBBench DEFAULT_INSERT_BATCH_SIZE
+QDRANT_INSERT_THREADS = 4   # VectorDBBench: min(cpu_count, 4) for thread-safe clients
+PERCENTS = (1, 10, 50, 90)
+SIZES = {"1k": 1_000, "10k": 10_000, "100k": 100_000, "1m": 975_000}
+NAME = "bench"
+
+# case -> (quantization, payload index)
+CASES = {
+    "full":      (None, False),
+    "full_pidx": (None, True),
+    "sq_pidx":   ("sq", True),   # Qdrant int8 scalar | pgvector halfvec index
+    "bq_pidx":   ("bq", True),   # Qdrant binary      | pgvector bit index
+}
+
+
+# ---------------------------------------------------------------- data
+
+def load_dataset(size):
+    d = ROOT / "datasets" / f"dbpedia_openai_{size}"
+    test = pq.read_table(d / "test.parquet")
+    queries = np.stack(test.column("emb").to_numpy(zero_copy_only=False)).astype(np.float32)
+    gt = {None: pq.read_table(d / "neighbors.parquet").column("neighbors_id").to_pylist()}
+    for p in PERCENTS:
+        gt[p] = pq.read_table(d / f"neighbors_label_lt{p}.parquet").column("neighbors_id").to_pylist()
+    return d / "train.parquet", np.load(d / "labels.npy"), queries, gt
+
+
+def iter_batches(train, labels):
+    for b in pq.ParquetFile(train).iter_batches(batch_size=BATCH):
+        ids = b.column("id").to_numpy()
+        emb = b.column("emb").flatten().to_numpy().reshape(-1, DIM)
+        yield ids, labels[ids], emb
+
+
+# ---------------------------------------------------------------- docker: memory + restarts
+
+class Docker:
+    """Minimal Docker Engine API client over the mounted unix socket."""
+
+    def __init__(self, project, service):
+        flt = json.dumps({"label": [f"com.docker.compose.project={project}",
+                                    f"com.docker.compose.service={service}"]})
+        found = self.call("GET", f"/containers/json?filters={quote(flt)}")
+        if not found:
+            raise SystemExit(f"DB container {project}/{service} not running")
+        self.cid = found[0]["Id"]
+
+    @staticmethod
+    def call(method, path):
+        conn = http.client.HTTPConnection("docker")
+        conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.sock.connect("/var/run/docker.sock")
+        conn.request(method, path)
+        body = conn.getresponse().read()
+        return json.loads(body) if body else None
+
+    def memory(self):
+        s = self.call("GET", f"/containers/{self.cid}/stats?stream=false&one-shot=true")["memory_stats"]
+        st = s.get("stats", {})
+        inactive = st.get("inactive_file", st.get("total_inactive_file", 0))
+        return {"used": s["usage"] - inactive,  # what `docker stats` shows
+                "anon": st.get("anon", st.get("rss", 0)),
+                "file": st.get("file", st.get("cache", 0)),
+                "shmem": st.get("shmem", 0)}
+
+    def restart(self, ready):
+        self.call("POST", f"/containers/{self.cid}/restart?t=30")
+        for _ in range(120):
+            try:
+                ready()
+                return
+            except Exception:
+                time.sleep(1)
+        raise SystemExit("DB did not come back after restart")
+
+
+class MemorySampler(threading.Thread):
+    def __init__(self, docker, interval=0.5):
+        super().__init__(daemon=True)
+        self.docker, self.interval = docker, interval
+        self.phase, self.samples, self._done = "idle", {}, threading.Event()
+
+    def run(self):
+        while not self._done.is_set():
+            try:
+                self.samples.setdefault(self.phase, []).append(self.docker.memory())
+            except Exception:
+                pass
+            self._done.wait(self.interval)
+
+    def stop(self):
+        self._done.set()
+        self.join()
+
+    def summary(self):
+        out = {}
+        for phase, rows in self.samples.items():
+            out[phase] = {f"{key}_{agg}_mb": round(f([r[key] for r in rows]) / 2**20, 1)
+                          for key in ("used", "anon", "file", "shmem")
+                          for agg, f in (("peak", max), ("last", lambda v: v[-1]))}
+        return out
+
+
+# ---------------------------------------------------------------- metrics
+
+def recall(gt, got, k):
+    gt = gt[:k]
+    return len(set(gt) & set(got[:k])) / min(k, len(gt)) if gt else 1.0
+
+
+def latency_stats(lat_s):
+    lat = np.asarray(lat_s) * 1000
+    return {"avg_ms": float(lat.mean()), "p50_ms": float(np.percentile(lat, 50)),
+            "p75_ms": float(np.percentile(lat, 75)), "p95_ms": float(np.percentile(lat, 95)),
+            "p99_ms": float(np.percentile(lat, 99))}
+
+
+def disk_usage(path):
+    """Bytes actually allocated on disk (mmap files are often sparse)."""
+    return sum(f.stat().st_blocks * 512 for f in Path(path).rglob("*") if f.is_file())
+
+
+# ---------------------------------------------------------------- engines
+
+class QdrantEngine:
+    def __init__(self, quant):
+        from qdrant_client import QdrantClient, models
+        self.m, self.quant = models, quant
+        self.url = os.environ["QDRANT_URL"]
+        self.client = QdrantClient(url=self.url, timeout=600, check_compatibility=False)
+
+    def connect(self):
+        from qdrant_client import QdrantClient
+        return QdrantClient(url=self.url, timeout=600, check_compatibility=False)
+
+    def ready(self):
+        self.client.get_collections()
+
+    def create(self):
+        m = self.m
+        if self.client.collection_exists(NAME):
+            self.client.delete_collection(NAME)
+        quant = {
+            None: None,
+            "sq": m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(
+                type=m.ScalarType.INT8, quantile=0.99, memory=m.Memory.CACHED)),
+            "bq": m.BinaryQuantization(binary=m.BinaryQuantizationConfig(memory=m.Memory.CACHED)),
+        }[self.quant]
+        self.client.create_collection(
+            NAME,
+            vectors_config=m.VectorParams(size=DIM, distance=m.Distance.COSINE, memory=m.Memory.CACHED),
+            hnsw_config=m.HnswConfigDiff(m=M, ef_construct=EF_CONSTRUCTION, memory=m.Memory.CACHED),
+            quantization_config=quant,
+            # 0 = no indexing while uploading (VectorDBBench does the same).
+            optimizers_config=m.OptimizersConfigDiff(indexing_threshold=0),
+        )
+
+    def upload(self, batches):
+        def put(batch):
+            ids, labels, emb = batch
+            self.client.upsert(NAME, wait=True, points=self.m.Batch(
+                ids=ids.tolist(), vectors=emb.tolist(), payloads=[{"label": int(x)} for x in labels]))
+        with ThreadPoolExecutor(QDRANT_INSERT_THREADS) as pool:
+            list(pool.map(put, batches))
+
+    def payload_index(self):
+        m = self.m
+        self.client.create_payload_index(NAME, "label", wait=True, field_schema=m.IntegerIndexParams(
+            type=m.IntegerIndexType.INTEGER, lookup=True, range=True, memory=m.Memory.CACHED))
+
+    def build_index(self, n):
+        # Same threshold VectorDBBench sets after loading (KB per segment).
+        self.client.update_collection(NAME, optimizers_config=self.m.OptimizersConfigDiff(indexing_threshold=100))
+        # Wait until every point sits in an HNSW-indexed segment and the optimizers
+        # are idle, confirmed on 3 consecutive polls. Searching earlier would hit
+        # unindexed appendable segments (brute force) and look artificially slow.
+        deadline, ok = time.time() + 12 * 3600, 0
+        while time.time() < deadline:
+            ok = ok + 1 if self._indexed(n) else 0
+            if ok == 3:
+                return self.ready_state(n)
+            time.sleep(0.5)
+        raise RuntimeError(f"index not complete after 12 h: {self.ready_state(n)}")
+
+    def _indexed(self, n):
+        info = self.client.get_collection(NAME)
+        return (info.status == self.m.CollectionStatus.GREEN and info.optimizer_status == "ok"
+                and info.points_count == n and (info.indexed_vectors_count or 0) >= n)
+
+    def ready_state(self, n):
+        info = self.client.get_collection(NAME)
+        return {"points": info.points_count, "indexed_vectors": info.indexed_vectors_count,
+                "segments": info.segments_count, "status": str(info.status), "fully_indexed": self._indexed(n)}
+
+    def settle(self):
+        pass
+
+    def sizes(self):
+        base = Path("/qdrant_storage/collections") / NAME
+        parts = {"vector_index": 0, "payload_index": 0, "quantized": 0, "vectors": 0,
+                 "payload": 0, "wal": 0, "other": 0}
+        for f in base.rglob("*"):
+            if not f.is_file():
+                continue
+            b, s = f.stat().st_blocks * 512, str(f.relative_to(base))
+            key = ("payload_index" if "payload_index" in s else "quantized" if "quantized" in s
+                   else "vector_index" if "vector_index" in s else "vectors" if "vector_storage" in s
+                   else "payload" if "payload_storage" in s else "wal" if s.startswith("0/wal") else "other")
+            parts[key] += b
+        return {f"{k}_mb": round(v / 2**20, 2) for k, v in parts.items()} | \
+               {"total_mb": round(disk_usage(base) / 2**20, 2)}
+
+    def searcher(self):
+        """Returns search(query, percent|None) -> ids, using its own client (safe per process)."""
+        m, client = self.m, self.connect()
+        params = m.SearchParams(hnsw_ef=EF_SEARCH, exact=False, quantization=(
+            m.QuantizationSearchParams(rescore=True, oversampling=OVERSAMPLING) if self.quant else None))
+        filters = {None: None} | {p: m.Filter(must=[m.FieldCondition(key="label", range=m.Range(lt=p))])
+                                  for p in PERCENTS}
+
+        def search(q, p):
+            res = client.query_points(NAME, query=q.tolist(), limit=K, search_params=params,
+                                      query_filter=filters[p], with_payload=False, with_vectors=False)
+            return [pt.id for pt in res.points]
+        return search
+
+    def plan(self, q, p):
+        return None
+
+
+class PgvectorEngine:
+    # (index expression + opclass, ORDER BY expression)
+    QUANT = {
+        None: ("embedding vector_cosine_ops", "embedding <=> %(q)s"),
+        "sq": (f"(embedding::halfvec({DIM})) halfvec_cosine_ops",
+               f"embedding::halfvec({DIM}) <=> %(q)s::halfvec({DIM})"),
+        "bq": (f"(binary_quantize(embedding)::bit({DIM})) bit_hamming_ops",
+               f"binary_quantize(embedding)::bit({DIM}) <~> binary_quantize(%(q)s)::bit({DIM})"),
+    }
+
+    def __init__(self, quant):
+        self.quant = quant
+        self.dsn = (f"host={os.environ['PG_HOST']} user={os.environ['PG_USER']} "
+                    f"password={os.environ['PG_PASSWORD']} dbname={os.environ['PG_DB']}")
+        self.conn = None
+
+    def connect(self):
+        import psycopg
+        from pgvector.psycopg import register_vector
+        conn = psycopg.connect(self.dsn, autocommit=True)
+        register_vector(conn)
+        conn.execute(f"SET hnsw.ef_search = {EF_SEARCH}")
+        conn.execute("SET hnsw.iterative_scan = relaxed_order")  # VectorDBBench default
+        return conn
+
+    def ready(self):
+        self.conn = self.connect()
+
+    def create(self):
+        c = self.conn
+        c.execute("DROP TABLE IF EXISTS items")
+        c.execute(f"CREATE TABLE items (id bigint, label int, embedding vector({DIM}))")
+        # Keep vectors inline in the heap instead of TOAST (as VectorDBBench does).
+        c.execute("ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN")
+        c.execute("CHECKPOINT")
+
+    def upload(self, batches):
+        c = self.conn
+        for ids, labels, emb in batches:
+            with c.transaction(), c.cursor() as cur, \
+                    cur.copy("COPY items (id, label, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
+                copy.set_types(["int8", "int4", "vector"])
+                for row in zip(ids.tolist(), labels.tolist(), emb):
+                    copy.write_row(row)
+
+    def payload_index(self):
+        self.conn.execute("CREATE INDEX items_label_idx ON items (label)")
+
+    def build_index(self, n):
+        expr, _ = self.QUANT[self.quant]
+        self.conn.execute(f"CREATE INDEX items_hnsw_idx ON items USING hnsw ({expr}) "
+                          f"WITH (m = {M}, ef_construction = {EF_CONSTRUCTION})")
+        return {}
+
+    def settle(self):
+        """Finish the post-load housekeeping before searching: vacuum (visibility map,
+        hint bits), fresh planner statistics and a checkpoint, then keep autovacuum
+        off this table so it cannot start in the middle of the query runs."""
+        self.conn.execute("VACUUM (ANALYZE) items")
+        self.conn.execute("CHECKPOINT")
+        self.conn.execute("ALTER TABLE items SET (autovacuum_enabled = false)")
+
+    def ready_state(self, n):
+        rows, valid = self.conn.execute(
+            "SELECT (SELECT count(*) FROM items), "
+            "(SELECT indisvalid AND indisready FROM pg_index WHERE indexrelid = 'items_hnsw_idx'::regclass)"
+        ).fetchone()
+        busy = self.conn.execute("SELECT count(*) FROM pg_stat_activity "
+                                 "WHERE backend_type = 'autovacuum worker' AND query LIKE '%items%'").fetchone()[0]
+        return {"points": rows, "index_valid": valid, "autovacuum_workers": busy,
+                "fully_indexed": rows == n and valid and busy == 0}
+
+    def sizes(self):
+        q = """SELECT pg_relation_size('items'), pg_total_relation_size('items'),
+                      pg_relation_size('items_hnsw_idx'),
+                      COALESCE(pg_relation_size(to_regclass('items_label_idx')), 0)"""
+        heap, total, hnsw, label = self.conn.execute(q).fetchone()
+        mb = lambda b: round(b / 2**20, 2)
+        return {"vectors_mb": mb(heap), "vector_index_mb": mb(hnsw),
+                "payload_index_mb": mb(label), "total_mb": mb(total)}
+
+    def _sql(self, p, explain=False):
+        _, order = self.QUANT[self.quant]
+        where = "" if p is None else f"WHERE label < {p}"
+        if self.quant is None:
+            sql = f"SELECT id FROM items {where} ORDER BY {order} LIMIT {K}"
+        else:  # oversample on the quantized index, rerank with full-precision cosine
+            fetch = int(K * OVERSAMPLING)
+            sql = (f"SELECT id FROM (SELECT id, embedding <=> %(q)s AS d FROM items {where} "
+                   f"ORDER BY {order} LIMIT {fetch}) i ORDER BY i.d LIMIT {K}")
+        return ("EXPLAIN " if explain else "") + sql
+
+    def searcher(self):
+        conn = self.connect()
+        sqls = {p: self._sql(p) for p in (None, *PERCENTS)}
+
+        def search(q, p):
+            return [r[0] for r in conn.execute(sqls[p], {"q": q}, prepare=True, binary=True).fetchall()]
+        return search
+
+    def plan(self, q, p):
+        conn = self.connect()
+        lines = [r[0] for r in conn.execute(self._sql(p, explain=True), {"q": q}).fetchall()]
+        conn.close()
+        text = "\n".join(lines)
+        # The planner may skip the HNSW index (exact Seq Scan + Sort) on small tables.
+        access = [name for name, hit in (("hnsw", "items_hnsw_idx" in text),
+                                         ("btree", "items_label_idx" in text),
+                                         ("seqscan", "Seq Scan" in text)) if hit]
+        return {"access": "+".join(access), "plan": lines}
+
+
+ENGINES = {"qdrant": QdrantEngine, "pgvector": PgvectorEngine}
+
+
+# ---------------------------------------------------------------- search stages
+
+def _conc_worker(engine_name, quant, queries, duration, barrier, out):
+    search = ENGINES[engine_name](quant).searcher()
+    rng = np.random.default_rng(os.getpid())
+    idx, count, lat = int(rng.integers(len(queries))), 0, []
+    barrier.wait()
+    start = time.perf_counter()
+    while time.perf_counter() < start + duration:
+        s = time.perf_counter()
+        search(queries[idx], None)
+        lat.append(time.perf_counter() - s)
+        count += 1
+        idx = (idx + 1) % len(queries)
+    out.put((count, time.perf_counter() - start, lat))
+    out.close()
+    out.join_thread()
+    os._exit(0)  # skip cleanup of connections inherited from the parent via fork
+
+
+def concurrent_search(engine_name, quant, queries, levels, duration):
+    """VectorDBBench concurrent stage: N processes loop over the queries for `duration` s."""
+    ctx = mp.get_context("fork")
+    results = []
+    for n in levels:
+        barrier, out = ctx.Barrier(n), ctx.Queue()
+        procs = [ctx.Process(target=_conc_worker, args=(engine_name, quant, queries, duration, barrier, out))
+                 for _ in range(n)]
+        for p in procs:
+            p.start()
+        got = [out.get() for _ in procs]
+        for p in procs:
+            p.join()
+        lat = [x for _, _, l in got for x in l]
+        qps = sum(c for c, _, _ in got) / max(d for _, d, _ in got)
+        results.append({"concurrency": n, "qps": qps} | latency_stats(lat))
+        print(f"    conc {n:>3}: {qps:9.1f} qps  p99 {results[-1]['p99_ms']:.2f} ms", flush=True)
+    return results
+
+
+def serial_search(search, queries, gt, p, runs):
+    """Every query once per run, one client; run 0 is the warm-up and dropped later."""
+    out = []
+    for _ in range(runs):
+        lat, r10, r100 = [], [], []
+        t0 = time.perf_counter()
+        for q, g in zip(queries, gt):
+            s = time.perf_counter()
+            got = search(q, p)
+            lat.append(time.perf_counter() - s)
+            r10.append(recall(g, got, 10))
+            r100.append(recall(g, got, K))
+        out.append({"qps": len(queries) / (time.perf_counter() - t0),
+                    "recall_at_10": float(np.mean(r10)), "recall_at_100": float(np.mean(r100))}
+                   | latency_stats(lat))
+    return out
+
+
+# ---------------------------------------------------------------- driver
+
+def run_build(engine_name, size, case, build, runs, levels, duration, data, docker):
+    quant, pidx = CASES[case]
+    train, labels, queries, gt = data
+    n = SIZES[size]
+    eng = ENGINES[engine_name](quant)
+
+    # Fresh DB process per build: empty caches, comparable memory numbers.
+    docker.restart(eng.ready)
+    sampler = MemorySampler(docker)
+    sampler.start()
+    res = {"engine": engine_name, "size": size, "n": n, "case": case, "build": build,
+           "quantization": quant, "payload_index": pidx,
+           "params": {"m": M, "ef_construct": EF_CONSTRUCTION, "ef_search": EF_SEARCH, "k": K,
+                      "oversampling": OVERSAMPLING if quant else None, "insert_batch": BATCH,
+                      "storage": "on disk, cached in RAM by the OS page cache (Qdrant memory=cached on all components)"}}
+    try:
+        eng.create()
+
+        sampler.phase = "upload"
+        t = time.perf_counter()
+        eng.upload(iter_batches(train, labels))
+        res["upload_s"] = time.perf_counter() - t
+
+        if pidx:
+            sampler.phase = "payload_index"
+            t = time.perf_counter()
+            eng.payload_index()
+            res["payload_index_s"] = time.perf_counter() - t
+
+        sampler.phase = "index_build"
+        t = time.perf_counter()
+        res["index_info"] = eng.build_index(n)
+        res["index_build_s"] = time.perf_counter() - t
+
+        sampler.phase = "settle"
+        t = time.perf_counter()
+        eng.settle()
+        res["settle_s"] = time.perf_counter() - t
+        res["ready"] = eng.ready_state(n)
+        if not res["ready"]["fully_indexed"]:
+            raise RuntimeError(f"not fully indexed before search: {res['ready']}")
+        res["load_s"] = res["upload_s"] + res.get("payload_index_s", 0) + res["index_build_s"]
+        res["disk"] = eng.sizes()
+        print(f"  [{case} b{build}] upload {res['upload_s']:.1f}s  pidx {res.get('payload_index_s', 0):.2f}s  "
+              f"index {res['index_build_s']:.1f}s  disk {res['disk']}", flush=True)
+
+        sampler.phase = "query_concurrent"
+        res["concurrent"] = concurrent_search(engine_name, quant, queries, levels, duration)
+
+        search = eng.searcher()
+        res["ready_after_concurrent"] = eng.ready_state(n)
+        res["serial"], res["plans"] = {}, {}
+        for p in (None, *PERCENTS):
+            key = "unfiltered" if p is None else f"label_lt{p}"
+            sampler.phase = f"query_{key}"
+            res["serial"][key] = serial_search(search, queries, gt[p], p, runs)
+            res["plans"][key] = eng.plan(queries[0], p)
+            last = res["serial"][key][-1]
+            print(f"    {key:>12}: recall@100 {last['recall_at_100']:.4f}  avg {last['avg_ms']:.2f}  "
+                  f"p99 {last['p99_ms']:.2f} ms", flush=True)
+    finally:
+        sampler.stop()
+        res["memory"] = sampler.summary()
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("engine", choices=ENGINES)
+    ap.add_argument("size", choices=SIZES)
+    ap.add_argument("--cases", default=",".join(CASES))
+    ap.add_argument("--builds", type=int, default=6)
+    ap.add_argument("--first-build", type=int, default=0)
+    ap.add_argument("--runs", type=int, default=6)
+    ap.add_argument("--concurrency", default=os.environ.get("NUM_CONCURRENCY", "1,5,10,20"))
+    ap.add_argument("--conc-duration", type=int, default=30)  # VectorDBBench CONCURRENCY_DURATION
+    a = ap.parse_args()
+
+    data = load_dataset(a.size)
+    docker = Docker(os.environ["DB_COMPOSE_PROJECT"], os.environ["DB_SERVICE"])
+    levels = [int(x) for x in a.concurrency.split(",") if x]
+    out_dir = ROOT / "results" / "bench" / a.engine / a.size
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for case in a.cases.split(","):
+        for b in range(a.first_build, a.first_build + a.builds):
+            if (out_dir / f"{case}_b{b}.json").exists():  # resume an interrupted run
+                print(f"{a.engine} {a.size} {case} build {b}: done, skipping", flush=True)
+                continue
+            print(f"{a.engine} {a.size} {case} build {b}", flush=True)
+            res = run_build(a.engine, a.size, case, b, a.runs, levels, a.conc_duration, data, docker)
+            (out_dir / f"{case}_b{b}.json").write_text(json.dumps(res, indent=1))
+
+
+if __name__ == "__main__":
+    main()

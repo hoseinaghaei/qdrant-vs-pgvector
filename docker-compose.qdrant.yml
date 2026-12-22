@@ -22,7 +22,7 @@ services:
       resources:
         limits:
           cpus: "${DB_CPUS:-4}"
-          memory: ${DB_MEMORY:-8g}
+          memory: ${DB_MEMORY:-4g}
 
   bench:
     extends:
@@ -30,6 +30,11 @@ services:
       service: bench
     environment:
       QDRANT_URL: http://qdrant:6333
+      DB_COMPOSE_PROJECT: bench-qdrant
+      DB_SERVICE: qdrant
+    volumes:
+      # Read-only view of Qdrant's storage, to measure index sizes on disk.
+      - qdrant_storage:/qdrant_storage:ro
     depends_on:
       qdrant:
         condition: service_healthy
