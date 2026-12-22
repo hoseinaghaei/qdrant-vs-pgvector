@@ -34,7 +34,7 @@ import os
 import socket
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import quote
 
@@ -221,8 +221,18 @@ class QdrantEngine:
             ids, labels, emb = batch
             self.client.upsert(NAME, wait=True, points=self.m.Batch(
                 ids=ids.tolist(), vectors=emb.tolist(), payloads=[{"label": int(x)} for x in labels]))
+        # Bounded: Executor.map would read the whole dataset into memory up front
+        # (6 GB at 1M); keep at most 2 batches per thread in flight instead.
         with ThreadPoolExecutor(QDRANT_INSERT_THREADS) as pool:
-            list(pool.map(put, batches))
+            pending = set()
+            for batch in batches:
+                if len(pending) >= 2 * QDRANT_INSERT_THREADS:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for f in done:
+                        f.result()
+                pending.add(pool.submit(put, batch))
+            for f in pending:
+                f.result()
 
     def payload_index(self):
         m = self.m
