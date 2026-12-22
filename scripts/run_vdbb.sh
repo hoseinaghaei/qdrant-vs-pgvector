@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Run one VectorDBBench custom-dataset case inside the bench container.
-#   usage: scripts/run_vdbb.sh <qdrant|pgvector> <1k|10k|100k|1m> [extra vectordbbench args]
+#   usage: scripts/run_vdbb.sh <qdrant|pgvector> <1k|10k|100k|500k> [extra vectordbbench args]
 # Both engines get the same HNSW parameters so results are comparable.
 set -eu
 
@@ -14,7 +14,7 @@ case "$SIZE" in
   1k)   N=1000 ;;
   10k)  N=10000 ;;
   100k) N=100000 ;;
-  1m)   N=975000 ;;
+  500k) N=500000 ;;
   *) echo "unknown size: $SIZE" >&2; exit 1 ;;
 esac
 

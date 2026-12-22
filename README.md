@@ -5,7 +5,7 @@ Advanced Databases course project. We compare two vector database systems on the
 - **Qdrant**: a database built specifically for vector search
 - **pgvector**: a PostgreSQL extension that adds vector search to a relational database
 
-The goal is to measure how each one scales from 1K to ~1M vectors (linear or worse?) and whether it holds up at full size.
+The goal is to measure how each one scales from 1K to 500K vectors (linear or worse?) and how it holds up as the data approaches the 4 GB memory limit. 500K vectors are about 2.9 GB of raw float32; we dropped the full 975K set, because a single build of all cases there takes many hours on a laptop.
 
 **Everything runs in Docker.** Nothing is installed on the host apart from Docker itself.
 
@@ -95,21 +95,21 @@ For each case, each build goes through these steps in order:
 **PostgreSQL tuning for the 4 GB limit** (set in `docker-compose.pgvector.yml`)
 - `shared_buffers=1GB`, the usual 25% of RAM
 - `effective_cache_size=3GB`
-- `maintenance_work_mem=1GB`. At 1M the HNSW graph no longer fits, and pgvector builds the rest on disk.
+- `maintenance_work_mem=1GB`. A pgvector HNSW index holds full vectors (about 3.9 GB at 500K), so at that size the graph is not expected to fit in it, and pgvector builds the rest on disk.
 - 3 parallel maintenance workers
 
 ## Dataset subsets
 
-`scripts/make_subsets.py` shuffles the 975K vectors once (seed 42) and takes prefixes of that order, so the subsets are nested and only the size changes:
+`scripts/make_subsets.py` shuffles the 975K vectors once (seed 42) and takes prefixes of that order, so the subsets are nested and only the size changes. `scripts/make_filters.py` then adds the `label` field and the filtered ground truth:
 
 | Name | Vectors | Queries | Ground truth |
 |---|---|---|---|
 | `dbpedia_openai_1k` | 1,000 | 1,000 | exact top-100 |
 | `dbpedia_openai_10k` | 10,000 | 1,000 | exact top-100 |
 | `dbpedia_openai_100k` | 100,000 | 1,000 | exact top-100 |
-| `dbpedia_openai_1m` | 975,000 | 1,000 | exact top-100 |
+| `dbpedia_openai_500k` | 500,000 | 1,000 | exact top-100 |
 
-- **Ground truth:** computed exactly by brute force for each subset (vectors are unit-norm, so inner product = cosine). At 975K it agrees 100% with the top-10 shipped with the dataset (`logs/make_subsets.log`).
+- **Ground truth:** computed exactly by brute force for each subset (vectors are unit-norm, so inner product = cosine). Built over the full 975K set, it agreed 100% with the top-10 shipped with the dataset (`logs/make_subsets.log`); `python scripts/make_subsets.py dbpedia_openai_1m` still builds that set.
 - **Output format:** each folder follows VectorDBBench's custom-dataset format: `train.parquet` (`id`, `emb`), `test.parquet` (`id`, `emb`), `neighbors.parquet` (`id`, `neighbors_id`), plus `orig_ids.npy`, which maps each new id to its row in the original `vectors.npy`.
 
 ## Reproduce

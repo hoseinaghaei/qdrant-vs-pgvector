@@ -1,5 +1,9 @@
-"""Cut nested 1K / 10K / 100K / 975K subsets out of DBpedia-OpenAI-1M and
+"""Cut nested 1K / 10K / 100K / 500K subsets out of DBpedia-OpenAI-1M and
 compute exact ground truth for each, in VectorDBBench custom-dataset format.
+(The full 975K set was dropped from the benchmark; pass dbpedia_openai_1m to
+build it. Its top-10 matched the dataset's shipped ground truth 100%.)
+
+usage: python scripts/make_subsets.py [subset names...]   (default: all in SIZES)
 
 Input  (datasets/raw/):  vectors.npy (975000 x 1536 float32), tests.jsonl
 Output (datasets/<name>/): train.parquet, test.parquet, neighbors.parquet,
@@ -19,7 +23,8 @@ RAW = ROOT / "datasets" / "raw"
 OUT = ROOT / "datasets"
 
 SIZES = {"dbpedia_openai_1k": 1_000, "dbpedia_openai_10k": 10_000,
-         "dbpedia_openai_100k": 100_000, "dbpedia_openai_1m": 975_000}
+         "dbpedia_openai_100k": 100_000, "dbpedia_openai_500k": 500_000}
+EXTRA = {"dbpedia_openai_1m": 975_000}  # built only on request
 N_QUERIES = 1_000
 K = 100
 SEED = 42
@@ -73,10 +78,11 @@ def main():
     queries = np.array([t["query"] for t in tests], dtype=np.float32)
     given_top10 = np.array([t["closest_ids"] for t in tests])
 
-    # One random permutation; every subset is a prefix of it, so 1K ⊂ 10K ⊂ 100K ⊂ 975K.
+    # One random permutation; every subset is a prefix of it, so 1K ⊂ 10K ⊂ 100K ⊂ 500K.
     perm = np.random.default_rng(SEED).permutation(total)
 
-    for name, size in SIZES.items():
+    wanted = sys.argv[1:] or list(SIZES)
+    for name, size in ((k, v) for k, v in (SIZES | EXTRA).items() if k in wanted):
         t0 = time.time()
         rows = np.sort(perm[:size])  # sorted -> sequential reads from the mmap
         d = OUT / name

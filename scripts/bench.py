@@ -23,7 +23,7 @@ graph, quantized vectors, payload index). Nothing is pinned in RAM.
 (The "cold" tier reads through a slower path: 100K build 506 s vs 298 s and
 6.5 -> 9.8 ms per query in our probe, so it is not the PostgreSQL equivalent.)
 
-usage: python scripts/bench.py <qdrant|pgvector> <1k|10k|100k|1m>
+usage: python scripts/bench.py <qdrant|pgvector> <1k|10k|100k|500k>
            [--cases full,full_pidx,sq_pidx,bq_pidx] [--builds 1] [--runs 4]
 """
 import argparse
@@ -51,7 +51,7 @@ OVERSAMPLING = float(os.environ.get("OVERSAMPLING", 3.0))  # Qdrant docs: 3x + r
 BATCH = 100                 # VectorDBBench DEFAULT_INSERT_BATCH_SIZE
 QDRANT_INSERT_THREADS = 4   # VectorDBBench: min(cpu_count, 4) for thread-safe clients
 PERCENTS = (1, 10, 50, 90)
-SIZES = {"1k": 1_000, "10k": 10_000, "100k": 100_000, "1m": 975_000}
+SIZES = {"1k": 1_000, "10k": 10_000, "100k": 100_000, "500k": 500_000}
 NAME = "bench"
 
 # case -> (quantization, payload index)

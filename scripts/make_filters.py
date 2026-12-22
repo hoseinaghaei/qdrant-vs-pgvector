@@ -9,6 +9,8 @@ VectorDBBench and Qdrant's filtered benchmark build their filter cases.
 Input  (datasets/<name>/): orig_ids.npy, test.parquet + datasets/raw/vectors.npy
 Output (datasets/<name>/): labels.npy (id -> label),
                            neighbors_label_lt{p}.parquet (id, neighbors_id)
+
+usage: python scripts/make_filters.py [subset names...]   (default: all in SIZES)
 """
 import sys
 import time
@@ -55,7 +57,7 @@ def filtered_ground_truth(queries, vectors, rows, labels):
 
 def main():
     vectors = np.load(RAW / "vectors.npy", mmap_mode="r")
-    for name in SIZES:
+    for name in sys.argv[1:] or SIZES:
         t0 = time.time()
         d = OUT / name
         rows = np.load(d / "orig_ids.npy")
