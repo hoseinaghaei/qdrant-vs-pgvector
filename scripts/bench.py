@@ -9,7 +9,7 @@ connection with STORAGE PLAIN and hnsw.iterative_scan = relaxed_order, recall
 - upload and index build separately (Qdrant indexing stays off during upload),
 - payload (label) filters at 1/10/50/90% selectivity, with and without a
   payload index, and the payload index build time and size,
-- avg/p50/p75/p95/p99 latency, every query set run RUNS times (first dropped),
+- avg/p50/p75/p95/p99 latency, every query set run --runs times (default 4, first dropped),
 - quantization with oversampling + rescoring (Qdrant) / reranking (pgvector),
 - DB container memory per phase (Docker API) and on-disk sizes.
 
@@ -24,7 +24,7 @@ graph, quantized vectors, payload index). Nothing is pinned in RAM.
 6.5 -> 9.8 ms per query in our probe, so it is not the PostgreSQL equivalent.)
 
 usage: python scripts/bench.py <qdrant|pgvector> <1k|10k|100k|1m>
-           [--cases full,full_pidx,sq_pidx,bq_pidx] [--builds 6] [--runs 6]
+           [--cases full,full_pidx,sq_pidx,bq_pidx] [--builds 1] [--runs 4]
 """
 import argparse
 import http.client
@@ -524,9 +524,9 @@ def main():
     ap.add_argument("engine", choices=ENGINES)
     ap.add_argument("size", choices=SIZES)
     ap.add_argument("--cases", default=",".join(CASES))
-    ap.add_argument("--builds", type=int, default=6)
+    ap.add_argument("--builds", type=int, default=1)
     ap.add_argument("--first-build", type=int, default=0)
-    ap.add_argument("--runs", type=int, default=6)
+    ap.add_argument("--runs", type=int, default=4)
     ap.add_argument("--concurrency", default=os.environ.get("NUM_CONCURRENCY", "1,5,10,20"))
     ap.add_argument("--conc-duration", type=int, default=30)  # VectorDBBench CONCURRENCY_DURATION
     a = ap.parse_args()

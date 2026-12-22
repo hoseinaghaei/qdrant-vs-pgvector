@@ -16,9 +16,7 @@ The goal is to measure how each one scales from 1K to ~1M vectors (linear or wor
   - VectorDBBench itself (`scripts/run_vdbb.sh`), kept as a standard cross-check for unfiltered search.
 - **Dataset:** [DBpedia entities × OpenAI `text-embedding-ada-002`](https://huggingface.co/datasets/KShivendu/dbpedia-entities-openai-1M): 1536 dimensions, cosine distance, real embeddings. We use Qdrant's packaged copy: <https://storage.googleapis.com/ann-filtered-benchmark/datasets/dbpedia_openai_1M.tgz> (975,000 vectors plus 5,000 separate test queries).
 - **Filter field:** the dataset has no metadata, so `scripts/make_filters.py` adds an integer `label` (0–99, exactly 1% of rows per value, seeded). The filter `label < p` therefore matches exactly p% of the rows (we test 1, 10, 50 and 90%). Only this field is generated; the vectors are real. VectorDBBench and Qdrant's filtered benchmark build their filter cases the same way.
-- **Repetitions:**
-  - Every build (upload plus index) is repeated, and the first build is dropped as a warm-up: 6 builds at 1K and 10K, 3 at 100K and 2 at 1M, because one build of all four cases takes about an hour at 100K and several hours at 1M.
-  - Inside each build, every query set runs 6 times. The first run is dropped and the other 5 are averaged.
+- **Repetitions:** each case is built once (upload plus index), so load times are single measurements. Inside that build, every query set runs 4 times; the first run warms the caches and is dropped, and the other 3 are averaged. Set `BUILDS` and `RUNS` in `scripts/run_all.sh` to change this.
 
 ### Flow (same as VectorDBBench)
 
@@ -33,7 +31,7 @@ For each case, each build goes through these steps in order:
 5. Build the HNSW index and wait until it is finished. For Qdrant, that means all points are in indexed segments and the optimizers are idle.
 6. Settle (pgvector: `VACUUM (ANALYZE)`, `CHECKPOINT`, autovacuum off for the table), then verify readiness.
 7. Concurrent search: 1, 5, 10 and 20 clients, 30 s each.
-8. Serial search: each of the 5 query sets (unfiltered, then `label` < 1/10/50/90%) runs 6 times.
+8. Serial search: each of the 5 query sets (unfiltered, then `label` < 1/10/50/90%) runs 4 times.
 
 ### Cases
 
@@ -136,7 +134,7 @@ scripts/run_all.sh                 # or e.g. scripts/run_all.sh 1k 10k
 
 # One engine / size / case by hand:
 qd up -d --wait qdrant
-qd run --rm bench python scripts/bench.py qdrant 10k --cases full_pidx --builds 2
+qd run --rm bench python scripts/bench.py qdrant 10k --cases full_pidx
 qd down
 
 # VectorDBBench cross-check (unfiltered):
