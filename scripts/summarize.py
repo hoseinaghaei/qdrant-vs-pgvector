@@ -16,6 +16,7 @@ import pandas as pd
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 RES = ROOT / "results" / "bench"
@@ -98,11 +99,17 @@ def style(ax, title, ylabel, logx=True, logy=False):
     if logx:
         ax.set_xscale("log")
         ax.set_xticks(list(SIZES.values()), list(SIZES))
+        ax.set_xlim(700, 1.4e6)
         ax.minorticks_off()
     if logy:
+        # 1-2-5 ticks with plain labels, so a range inside one decade still has labels.
         ax.set_yscale("log")
+        ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5)))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        ax.yaxis.set_minor_formatter(NullFormatter())
     ax.grid(True, color=GRID, linewidth=0.8)
     ax.tick_params(colors=INK2, labelsize=8)
+    ax.tick_params(which="minor", length=0)
     for s in ax.spines.values():
         s.set_visible(False)
 
