@@ -286,6 +286,74 @@ def markdown(build, query, conc):
     (RES / "summary.md").write_text("\n".join(out) + "\n")
 
 
+def html(build, query, conc):
+    """Same content as summary.md as one HTML page (tables + charts) for a browser."""
+    def table(df, cols, names, nd):
+        df = df[cols].rename(columns=dict(zip(cols, names)))
+        return df.to_html(index=False, na_rep="–", border=0, classes="t",
+                          float_format=lambda v: f"{v:,.{nd}f}")
+
+    parts = ["<h2>Growth with dataset size</h2><p>Log-log slope from 10K to 1M: ≈1 linear, &lt;1 sub-linear, "
+             "&gt;1 super-linear (needs at least two sizes ≥ 10K).</p>"]
+    rows = []
+    for e in ENGINES:
+        for c in CASES:
+            b = build[(build.engine == e) & (build.case == c)]
+            q = query[(query.engine == e) & (query.case == c) & (query.query_set == "unfiltered")]
+            if not b.empty:
+                rows.append({"engine": e, "case": c, "upload": growth_exponent(b, "upload_s"),
+                             "HNSW build": growth_exponent(b, "index_build_s"),
+                             "avg latency": growth_exponent(q, "avg_ms"), "p99 latency": growth_exponent(q, "p99_ms")})
+    if rows:
+        g = pd.DataFrame(rows)
+        parts.append(table(g, list(g.columns), list(g.columns), 2))
+    for s in SIZES:
+        b, q, c = build[build["size"] == s], query[query["size"] == s], conc[conc["size"] == s]
+        if b.empty:
+            continue
+        parts.append(f"<h2>{s} — {SIZES[s]:,} vectors</h2><h3>Load, disk and memory</h3>")
+        parts.append(table(b.sort_values(["case", "engine"]),
+                           ["engine", "case", "upload_s", "payload_index_s", "index_build_s", "settle_s", "load_s",
+                            "disk_payload_index_mb", "disk_vector_index_mb", "disk_quantized_mb", "disk_total_mb",
+                            "mem_upload_peak_mb", "mem_index_build_peak_mb", "mem_query_unfiltered_peak_mb"],
+                           ["engine", "case", "upload s", "payload idx s", "HNSW build s", "settle s", "total load s",
+                            "payload idx MB", "HNSW idx MB", "quantized MB", "disk total MB",
+                            "mem peak upload MB", "mem peak build MB", "mem peak query MB"], 2))
+        parts.append("<h3>Serial search (k = 100)</h3>")
+        parts.append(table(q.sort_values(["case", "query_set", "engine"]),
+                           ["engine", "case", "query_set", "recall_at_10", "recall_at_100", *LAT, "qps", "pg_access_path"],
+                           ["engine", "case", "query set", "recall@10", "recall@100", "avg ms", "p50 ms", "p75 ms",
+                            "p95 ms", "p99 ms", "QPS", "pg plan"], 3))
+        parts.append("<h3>Concurrent search (unfiltered, 30 s per level)</h3>")
+        parts.append(table(c.sort_values(["case", "engine", "concurrency"]),
+                           ["engine", "case", "concurrency", "qps", "avg_ms", "p95_ms", "p99_ms"],
+                           ["engine", "case", "clients", "QPS", "avg ms", "p95 ms", "p99 ms"], 2))
+    parts.append("<h2>Charts</h2>" + "".join(f'<figure><img src="charts/{p.name}" alt="{p.stem}"></figure>'
+                                             for p in sorted(CHARTS.glob("*.png"))))
+    done = ", ".join(f"{e} {s}" for s in SIZES for e in ENGINES
+                     if not build[(build.engine == e) & (build["size"] == s)].empty)
+    page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Qdrant vs pgvector results</title>
+<style>
+:root {{ --bg:#fcfcfb; --fg:#0b0b0b; --muted:#52514e; --line:#e4e3df; --head:#f3f2ef; }}
+@media (prefers-color-scheme: dark) {{ :root {{ --bg:#1a1a19; --fg:#f0efec; --muted:#c3c2b7; --line:#3a3936; --head:#242422; }} }}
+body {{ background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system, system-ui, sans-serif; margin:0 auto; padding:24px 16px; max-width:1400px; }}
+h1 {{ font-size:22px; margin:0 0 4px; }} h2 {{ font-size:18px; margin:32px 0 8px; border-top:1px solid var(--line); padding-top:16px; }}
+h3 {{ font-size:15px; margin:20px 0 6px; color:var(--muted); }} p {{ color:var(--muted); margin:4px 0 12px; }}
+.wrap {{ overflow-x:auto; }} table.t {{ border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:12.5px; }}
+table.t th, table.t td {{ padding:4px 10px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }}
+table.t th {{ background:var(--head); position:sticky; top:0; }} table.t td:nth-child(-n+3), table.t th:nth-child(-n+3) {{ text-align:left; }}
+figure {{ margin:16px 0; }} img {{ max-width:100%; border:1px solid var(--line); border-radius:6px; background:#fcfcfb; }}
+</style></head><body>
+<h1>Qdrant vs pgvector — benchmark results</h1>
+<p>DBpedia-OpenAI (1536-d, cosine). HNSW m=16, ef_construct=200, ef_search=128, k=100; quantized cases oversample 3× and rescore.
+Both DBs 4 GB / 4 CPUs. One build per case; each query set ran 4 times, first dropped, rest averaged.</p>
+<p><strong>Finished so far:</strong> {done}.</p>
+{"".join(f'<div class="wrap">{x}</div>' if x.startswith("<table") else x for x in parts)}
+</body></html>"""
+    (RES / "summary.html").write_text(page)
+
+
 def main():
     build, query, conc = tables(load())
     build.to_csv(RES / "summary_build.csv", index=False)
@@ -293,6 +361,7 @@ def main():
     conc.to_csv(RES / "summary_conc.csv", index=False)
     charts(build, query, conc)
     markdown(build, query, conc)
+    html(build, query, conc)
     print(f"{len(build)} build rows, {len(query)} query rows -> {RES / 'summary.md'}")
 
 
