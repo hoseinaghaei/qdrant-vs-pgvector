@@ -38,6 +38,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    # No swap on top of the limit (Docker's default would allow as much swap again).
+    memswap_limit: ${DB_MEMORY:-4g}
     deploy:
       resources:
         limits:

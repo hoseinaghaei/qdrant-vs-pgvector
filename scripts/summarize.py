@@ -60,6 +60,8 @@ def tables(data):
             row[f"disk_{part}"] = mean([b["disk"].get(part) for b in builds])
         for ph in MEM_PHASES:
             row[f"mem_{ph}_peak_mb"] = mean([b["memory"].get(ph, {}).get("used_peak_mb") for b in builds])
+            # usage incl. inactive page cache: how close the container is to its 4 GB limit
+            row[f"mem_{ph}_usage_peak_mb"] = mean([b["memory"].get(ph, {}).get("usage_peak_mb") for b in builds])
         build.append(row)
 
         for qs in QSETS:

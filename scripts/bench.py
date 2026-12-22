@@ -109,13 +109,14 @@ class Docker:
         st = s.get("stats", {})
         inactive = st.get("inactive_file", st.get("total_inactive_file", 0))
         return {"used": s["usage"] - inactive,  # what `docker stats` shows
+                "usage": s["usage"],              # incl. inactive page cache: pressure vs the limit
                 "anon": st.get("anon", st.get("rss", 0)),
                 "file": st.get("file", st.get("cache", 0)),
                 "shmem": st.get("shmem", 0)}
 
     def restart(self, ready):
         self.call("POST", f"/containers/{self.cid}/restart?t=30")
-        for _ in range(120):
+        for _ in range(600):  # a large collection takes a while to load
             try:
                 ready()
                 return
@@ -132,21 +133,31 @@ class MemorySampler(threading.Thread):
 
     def run(self):
         while not self._done.is_set():
-            try:
-                self.samples.setdefault(self.phase, []).append(self.docker.memory())
-            except Exception:
-                pass
+            self._sample()
             self._done.wait(self.interval)
+
+    def set(self, phase):
+        """Switch phase, sampling at the boundary so short phases are never empty."""
+        self._sample()
+        self.phase = phase
+        self._sample()
+
+    def _sample(self):
+        try:
+            self.samples.setdefault(self.phase, []).append(self.docker.memory())
+        except Exception:
+            pass
 
     def stop(self):
         self._done.set()
         self.join()
+        self._sample()
 
     def summary(self):
         out = {}
         for phase, rows in self.samples.items():
             out[phase] = {f"{key}_{agg}_mb": round(f([r[key] for r in rows]) / 2**20, 1)
-                          for key in ("used", "anon", "file", "shmem")
+                          for key in ("used", "usage", "anon", "file", "shmem")
                           for agg, f in (("peak", max), ("last", lambda v: v[-1]))}
         return out
 
@@ -224,11 +235,15 @@ class QdrantEngine:
         # Wait until every point sits in an HNSW-indexed segment and the optimizers
         # are idle, confirmed on 3 consecutive polls. Searching earlier would hit
         # unindexed appendable segments (brute force) and look artificially slow.
-        deadline, ok = time.time() + 12 * 3600, 0
+        # The build time stops at the first poll of that streak (not after the confirmations).
+        t0, deadline, ok, first = time.perf_counter(), time.time() + 12 * 3600, 0, None
         while time.time() < deadline:
-            ok = ok + 1 if self._indexed(n) else 0
+            if self._indexed(n):
+                ok, first = ok + 1, first or time.perf_counter()
+            else:
+                ok, first = 0, None
             if ok == 3:
-                return self.ready_state(n)
+                return self.ready_state(n) | {"elapsed_s": first - t0}
             time.sleep(0.5)
         raise RuntimeError(f"index not complete after 12 h: {self.ready_state(n)}")
 
@@ -243,7 +258,19 @@ class QdrantEngine:
                 "segments": info.segments_count, "status": str(info.status), "fully_indexed": self._indexed(n)}
 
     def settle(self):
-        pass
+        """After the optimizer reports done, Qdrant still deletes the replaced segments in
+        the background. Wait until the collection's files stop changing (5 s), so the
+        cleanup cannot overlap the searches or the disk-size measurement."""
+        base, last, same = Path("/qdrant_storage/collections") / NAME, None, 0
+        deadline = time.time() + 3600
+        while same < 5 and time.time() < deadline:
+            cur = (disk_usage(base), self.client.get_collection(NAME).segments_count)
+            same = same + 1 if cur == last else 0
+            last = cur
+            time.sleep(1)
+
+    def drop(self):
+        self.client.delete_collection(NAME)
 
     def sizes(self):
         base = Path("/qdrant_storage/collections") / NAME
@@ -257,8 +284,10 @@ class QdrantEngine:
                    else "vector_index" if "vector_index" in s else "vectors" if "vector_storage" in s
                    else "payload" if "payload_storage" in s else "wal" if s.startswith("0/wal") else "other")
             parts[key] += b
+        total = disk_usage(base)
+        # total_mb excludes the WAL, as pg_total_relation_size does for PostgreSQL.
         return {f"{k}_mb": round(v / 2**20, 2) for k, v in parts.items()} | \
-               {"total_mb": round(disk_usage(base) / 2**20, 2)}
+               {"total_mb": round((total - parts["wal"]) / 2**20, 2), "total_with_wal_mb": round(total / 2**20, 2)}
 
     def searcher(self):
         """Returns search(query, percent|None) -> ids, using its own client (safe per process)."""
@@ -328,8 +357,24 @@ class PgvectorEngine:
 
     def build_index(self, n):
         expr, _ = self.QUANT[self.quant]
-        self.conn.execute(f"CREATE INDEX items_hnsw_idx ON items USING hnsw ({expr}) "
-                          f"WITH (m = {M}, ef_construction = {EF_CONSTRUCTION})")
+        done = threading.Event()
+
+        def progress():  # long builds (1M) print a line per minute
+            conn = self.connect()
+            while not done.wait(60):
+                row = conn.execute("SELECT phase, tuples_done, tuples_total, blocks_done, blocks_total "
+                                   "FROM pg_stat_progress_create_index").fetchone()
+                if row:
+                    print(f"    build progress: {row[0]} tuples {row[1]}/{row[2]} blocks {row[3]}/{row[4]}",
+                          flush=True)
+            conn.close()
+
+        threading.Thread(target=progress, daemon=True).start()
+        try:
+            self.conn.execute(f"CREATE INDEX items_hnsw_idx ON items USING hnsw ({expr}) "
+                              f"WITH (m = {M}, ef_construction = {EF_CONSTRUCTION})")
+        finally:
+            done.set()
         return {}
 
     def settle(self):
@@ -339,6 +384,9 @@ class PgvectorEngine:
         self.conn.execute("VACUUM (ANALYZE) items")
         self.conn.execute("CHECKPOINT")
         self.conn.execute("ALTER TABLE items SET (autovacuum_enabled = false)")
+
+    def drop(self):
+        self.conn.execute("DROP TABLE IF EXISTS items")
 
     def ready_state(self, n):
         rows, valid = self.conn.execute(
@@ -471,23 +519,23 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
     try:
         eng.create()
 
-        sampler.phase = "upload"
+        sampler.set("upload")
         t = time.perf_counter()
         eng.upload(iter_batches(train, labels))
         res["upload_s"] = time.perf_counter() - t
 
         if pidx:
-            sampler.phase = "payload_index"
+            sampler.set("payload_index")
             t = time.perf_counter()
             eng.payload_index()
             res["payload_index_s"] = time.perf_counter() - t
 
-        sampler.phase = "index_build"
+        sampler.set("index_build")
         t = time.perf_counter()
         res["index_info"] = eng.build_index(n)
-        res["index_build_s"] = time.perf_counter() - t
+        res["index_build_s"] = res["index_info"].pop("elapsed_s", time.perf_counter() - t)
 
-        sampler.phase = "settle"
+        sampler.set("settle")
         t = time.perf_counter()
         eng.settle()
         res["settle_s"] = time.perf_counter() - t
@@ -499,7 +547,7 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
         print(f"  [{case} b{build}] upload {res['upload_s']:.1f}s  pidx {res.get('payload_index_s', 0):.2f}s  "
               f"index {res['index_build_s']:.1f}s  disk {res['disk']}", flush=True)
 
-        sampler.phase = "query_concurrent"
+        sampler.set("query_concurrent")
         res["concurrent"] = concurrent_search(engine_name, quant, queries, levels, duration)
 
         search = eng.searcher()
@@ -507,15 +555,20 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
         res["serial"], res["plans"] = {}, {}
         for p in (None, *PERCENTS):
             key = "unfiltered" if p is None else f"label_lt{p}"
-            sampler.phase = f"query_{key}"
+            sampler.set(f"query_{key}")
             res["serial"][key] = serial_search(search, queries, gt[p], p, runs)
             res["plans"][key] = eng.plan(queries[0], p)
             last = res["serial"][key][-1]
             print(f"    {key:>12}: recall@100 {last['recall_at_100']:.4f}  avg {last['avg_ms']:.2f}  "
                   f"p99 {last['p99_ms']:.2f} ms", flush=True)
+        res["disk_final"] = eng.sizes()  # cross-check: must equal res["disk"]
     finally:
         sampler.stop()
         res["memory"] = sampler.summary()
+        try:  # leave nothing behind for the next restart to reload
+            eng.drop()
+        except Exception as e:
+            print(f"  cleanup failed: {e}", flush=True)
     return res
 
 
