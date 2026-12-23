@@ -9,6 +9,12 @@ The goal is to measure how each one scales from 1K to 500K vectors (linear or wo
 
 **Everything runs in Docker.** Nothing is installed on the host apart from Docker itself.
 
+## Results
+
+- **[docs/benchmark-comparison.md](docs/benchmark-comparison.md):** the written comparison (findings, tables, where each engine is good or bad, caveats).
+- **`results/bench/summary.html`** (open locally) and **[summary.md](results/bench/summary.md):** every number, with charts in `results/bench/charts/`.
+- **Raw data:** `results/bench/<engine>/<size>/<case>_b0.json`, one file per build.
+
 ## Benchmark method
 
 - **Tools:**
@@ -17,6 +23,10 @@ The goal is to measure how each one scales from 1K to 500K vectors (linear or wo
 - **Dataset:** [DBpedia entities × OpenAI `text-embedding-ada-002`](https://huggingface.co/datasets/KShivendu/dbpedia-entities-openai-1M): 1536 dimensions, cosine distance, real embeddings. We use Qdrant's packaged copy: <https://storage.googleapis.com/ann-filtered-benchmark/datasets/dbpedia_openai_1M.tgz> (975,000 vectors plus 5,000 separate test queries).
 - **Filter field:** the dataset has no metadata, so `scripts/make_filters.py` adds an integer `label` (0–99, exactly 1% of rows per value, seeded). The filter `label < p` therefore matches exactly p% of the rows (we test 1, 10, 50 and 90%). Only this field is generated; the vectors are real. VectorDBBench and Qdrant's filtered benchmark build their filter cases the same way.
 - **Repetitions:** each case is built once (upload plus index), so load times are single measurements. Inside that build, every query set runs 4 times; the first run warms the caches and is dropped, and the other 3 are averaged. Set `BUILDS` and `RUNS` in `scripts/run_all.sh` to change this.
+- **pgvector at 500K (time budget):**
+  - The four cases share one loaded table (`bench.py --reuse`), which is valid because a pgvector HNSW index does not depend on the btree.
+  - Query sets use 300 queries × 2 runs (`--queries 300 --runs 2`).
+  - See the deviations in the comparison doc.
 
 ### Flow (same as VectorDBBench)
 
