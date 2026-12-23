@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Run one VectorDBBench custom-dataset case inside the bench container.
-#   usage: scripts/run_vdbb.sh <qdrant|pgvector> <1k|10k|100k|500k> [extra vectordbbench args]
+#   usage: scripts/run_vdbb.sh <qdrant|pgvector> <size: 1k|10k|100k|500k|1m|...> [extra vectordbbench args]
 # Both engines get the same HNSW parameters so results are comparable.
 set -eu
 
@@ -10,13 +10,9 @@ M="${HNSW_M:-16}"
 EF_CONSTRUCTION="${HNSW_EF_CONSTRUCTION:-200}"
 EF_SEARCH="${HNSW_EF_SEARCH:-128}"
 
-case "$SIZE" in
-  1k)   N=1000 ;;
-  10k)  N=10000 ;;
-  100k) N=100000 ;;
-  500k) N=500000 ;;
-  *) echo "unknown size: $SIZE" >&2; exit 1 ;;
-esac
+# Size name and vector count from the shared parser (1m = all 975K vectors).
+set -- $(python -c "import sys; sys.path.insert(0, 'scripts'); from sizes import parse; print(*parse('$SIZE'))") "$@"
+SIZE="$1"; N="$2"; shift 2
 
 DATASET="dbpedia_openai_${SIZE}"
 COMMON="--case-type PerformanceCustomDataset

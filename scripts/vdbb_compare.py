@@ -11,13 +11,20 @@ Input : results/QdrantLocal/*.json, results/PgVector/*.json (scripts/run_vdbb.sh
 Output: results/vdbb_crosscheck.md
 """
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RES = ROOT / "results"
 ENGINES = {"qdrant": "QdrantLocal", "pgvector": "PgVector"}
 OUR_CASE = {"qdrant": "full_pidx", "pgvector": "full"}
-SIZES = ("1k", "10k", "100k")
+
+
+def sizes():
+    """Sizes with a VectorDBBench result (from its file names), smallest first."""
+    found = {re.search(r"-(\d+[km]?)-\d{8}-", f.name)[1] for f in RES.glob("*/result_*.json")}
+    unit = {"k": 1e3, "m": 1e6}
+    return sorted(found, key=lambda s: float(s.rstrip("km")) * unit.get(s[-1], 1))
 
 
 def vdbb(engine, size):
@@ -48,7 +55,7 @@ def main():
     rows = ["| Engine | Size | Source | Insert s | Optimize s | Recall@100 | p50 ms | p95 ms | p99 ms "
             "| QPS 1 / 5 / 10 / 20 clients |", "|---|---|---|---|---|---|---|---|---|---|"]
     for engine in ENGINES:
-        for size in SIZES:
+        for size in sizes():
             for name, r in (("VectorDBBench", vdbb(engine, size)), (f"ours ({OUR_CASE[engine]})", ours(engine, size))):
                 if r is None:
                     continue

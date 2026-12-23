@@ -16,6 +16,7 @@ services:
       RESULTS_LOCAL_DIR: /work/results
       LOG_FILE: /work/logs/vectordb_bench.log
       NUM_CONCURRENCY: ${NUM_CONCURRENCY:-1,5,10,20}
+      TZ: ${TZ:-UTC}
     deploy:
       resources:
         limits:

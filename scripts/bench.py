@@ -23,8 +23,9 @@ graph, quantized vectors, payload index). Nothing is pinned in RAM.
 (The "cold" tier reads through a slower path: 100K build 506 s vs 298 s and
 6.5 -> 9.8 ms per query in our probe, so it is not the PostgreSQL equivalent.)
 
-usage: python scripts/bench.py <qdrant|pgvector> <1k|10k|100k|500k>
+usage: python scripts/bench.py <qdrant|pgvector> <size: 1k|10k|100k|500k|1m|...>
            [--cases full,full_pidx,sq_pidx,bq_pidx] [--builds 1] [--runs 4]
+           [--queries N] [--share-table]   (see --help)
 """
 import argparse
 import http.client
@@ -41,6 +42,8 @@ from urllib.parse import quote
 import numpy as np
 import pyarrow.parquet as pq
 
+from sizes import dataset_dir, parse
+
 ROOT = Path(__file__).resolve().parent.parent
 DIM = 1536
 K = 100
@@ -51,7 +54,6 @@ OVERSAMPLING = float(os.environ.get("OVERSAMPLING", 3.0))  # Qdrant docs: 3x + r
 BATCH = 100                 # VectorDBBench DEFAULT_INSERT_BATCH_SIZE
 QDRANT_INSERT_THREADS = 4   # VectorDBBench: min(cpu_count, 4) for thread-safe clients
 PERCENTS = (1, 10, 50, 90)
-SIZES = {"1k": 1_000, "10k": 10_000, "100k": 100_000, "500k": 500_000}
 NAME = "bench"
 
 # case -> (quantization, payload index)
@@ -63,11 +65,32 @@ CASES = {
 }
 
 
+# ---------------------------------------------------------------- progress
+
+def log(msg):
+    """Timestamped progress line (shows up live in the driver's console and log file)."""
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def with_progress(batches, n, what):
+    """Pass batches through, logging every 10% with elapsed time and a rough ETA
+    (only from 10K vectors up; smaller uploads take a second)."""
+    done, step, t0 = 0, (1 if n >= 10_000 else 11), time.perf_counter()
+    for batch in batches:
+        yield batch
+        done += len(batch[0])
+        if done * 10 >= step * n:
+            el = time.perf_counter() - t0
+            log(f"    {what}: {done * 100 // n:3d}%  ({done:,}/{n:,})  {el:6.0f}s elapsed, "
+                f"~{el * (n - done) / done:.0f}s left")
+            step = done * 10 // n + 1
+
+
 # ---------------------------------------------------------------- data
 
-def load_dataset(size, n_queries=None):
+def load_dataset(n, n_queries=None):
     """n_queries: use only the first N test queries (and their ground truth)."""
-    d = ROOT / "datasets" / f"dbpedia_openai_{size}"
+    d = ROOT / "datasets" / dataset_dir(n)
     test = pq.read_table(d / "test.parquet")
     queries = np.stack(test.column("emb").to_numpy(zero_copy_only=False)).astype(np.float32)[:n_queries]
     gt = {None: pq.read_table(d / "neighbors.parquet").column("neighbors_id").to_pylist()[:n_queries]}
@@ -248,7 +271,13 @@ class QdrantEngine:
         # unindexed appendable segments (brute force) and look artificially slow.
         # The build time stops at the first poll of that streak (not after the confirmations).
         t0, deadline, ok, first = time.perf_counter(), time.time() + 12 * 3600, 0, None
+        next_log = t0 + 30
         while time.time() < deadline:
+            if time.perf_counter() >= next_log:  # progress every 30 s
+                info = self.client.get_collection(NAME)
+                log(f"    index build: {info.indexed_vectors_count or 0:,}/{n:,} vectors indexed, "
+                    f"{info.segments_count} segments, status {info.status}, {time.perf_counter() - t0:.0f}s")
+                next_log += 30
             if self._indexed(n):
                 ok, first = ok + 1, first or time.perf_counter()
             else:
@@ -376,8 +405,7 @@ class PgvectorEngine:
                 row = conn.execute("SELECT phase, tuples_done, tuples_total, blocks_done, blocks_total "
                                    "FROM pg_stat_progress_create_index").fetchone()
                 if row:
-                    print(f"    build progress: {row[0]} tuples {row[1]}/{row[2]} blocks {row[3]}/{row[4]}",
-                          flush=True)
+                    log(f"    build progress: {row[0]} tuples {row[1]}/{row[2]} blocks {row[3]}/{row[4]}")
             conn.close()
 
         threading.Thread(target=progress, daemon=True).start()
@@ -511,14 +539,14 @@ def concurrent_search(engine_name, quant, queries, levels, duration):
         lat = [x for _, _, l in got for x in l]
         qps = sum(c for c, _, _ in got) / max(d for _, d, _ in got)
         results.append({"concurrency": n, "qps": qps} | latency_stats(lat))
-        print(f"    conc {n:>3}: {qps:9.1f} qps  p99 {results[-1]['p99_ms']:.2f} ms", flush=True)
+        log(f"    conc {n:>3} clients: {qps:9.1f} qps  avg {results[-1]['avg_ms']:.2f}  p99 {results[-1]['p99_ms']:.2f} ms")
     return results
 
 
-def serial_search(search, queries, gt, p, runs):
+def serial_search(search, queries, gt, p, runs, key=""):
     """Every query once per run, one client; run 0 is the warm-up and dropped later."""
     out = []
-    for _ in range(runs):
+    for i in range(runs):
         lat, r10, r100 = [], [], []
         t0 = time.perf_counter()
         for q, g in zip(queries, gt):
@@ -530,6 +558,10 @@ def serial_search(search, queries, gt, p, runs):
         out.append({"qps": len(queries) / (time.perf_counter() - t0),
                     "recall_at_10": float(np.mean(r10)), "recall_at_100": float(np.mean(r100))}
                    | latency_stats(lat))
+        r = out[-1]
+        log(f"    {key:>12} run {i + 1}/{runs}{' (warm-up, dropped)' if i == 0 else ''}: "
+            f"recall@100 {r['recall_at_100']:.4f}  avg {r['avg_ms']:.2f}  p95 {r['p95_ms']:.2f}  "
+            f"p99 {r['p99_ms']:.2f} ms  {r['qps']:.0f} qps")
     return out
 
 
@@ -538,10 +570,11 @@ def serial_search(search, queries, gt, p, runs):
 def run_build(engine_name, size, case, build, runs, levels, duration, data, docker, reuse=None):
     quant, pidx = CASES[case]
     train, labels, queries, gt = data
-    n = SIZES[size]
+    size, n = parse(size)
     eng = ENGINES[engine_name](quant)
 
     # Fresh DB process per build: empty caches, comparable memory numbers.
+    log("  restarting the database (empty caches)")
     docker.restart(eng.ready)
     sampler = MemorySampler(docker)
     sampler.start()
@@ -551,6 +584,8 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
                       "oversampling": OVERSAMPLING if quant else None, "insert_batch": BATCH,
                       "storage": "on disk, cached in RAM by the OS page cache (Qdrant memory=cached on all components)"},
            "queries": len(queries), "runs": runs}
+    # reuse = {"upload_s", "index_build_s"} of the build that loaded the table; {} = keep the
+    # table after this build so later cases can reuse it (pgvector --share-table).
     reused = bool(reuse) and eng.table_rows() == n
     try:
         if reused:
@@ -558,29 +593,39 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
             # kept, its build) time comes from that build's log line.
             res["reused"] = reuse
             res["upload_s"] = reuse["upload_s"]
+            log(f"  reusing the loaded table ({n:,} rows); upload time taken from that build")
             eng.drop_indexes(hnsw=not eng.hnsw_matches(), btree=True)
         else:
             eng.create()
 
+            log(f"  upload: {n:,} vectors in batches of {BATCH}")
             sampler.set("upload")
             t = time.perf_counter()
-            eng.upload(iter_batches(train, labels))
+            eng.upload(with_progress(iter_batches(train, labels), n, "upload"))
             res["upload_s"] = time.perf_counter() - t
+            log(f"  upload done in {res['upload_s']:.1f}s")
 
         if pidx:
+            log("  payload index on `label`")
             sampler.set("payload_index")
             t = time.perf_counter()
             eng.payload_index()
             res["payload_index_s"] = time.perf_counter() - t
+            log(f"  payload index done in {res['payload_index_s']:.2f}s")
 
         if reused and eng.hnsw_matches():
             res["index_info"], res["index_build_s"] = {"reused": True}, reuse["index_build_s"]
+            log("  HNSW index reused from the build that loaded the table")
         else:
+            log(f"  HNSW build (m={M}, ef_construct={EF_CONSTRUCTION}"
+                f"{', quantization ' + quant if quant else ''})")
             sampler.set("index_build")
             t = time.perf_counter()
             res["index_info"] = eng.build_index(n)
             res["index_build_s"] = res["index_info"].pop("elapsed_s", time.perf_counter() - t)
+            log(f"  HNSW build done in {res['index_build_s']:.1f}s")
 
+        log("  settle + readiness check")
         sampler.set("settle")
         t = time.perf_counter()
         eng.settle()
@@ -593,16 +638,18 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
         print(f"  [{case} b{build}] upload {res['upload_s']:.1f}s  pidx {res.get('payload_index_s', 0):.2f}s  "
               f"index {res['index_build_s']:.1f}s  disk {res['disk']}", flush=True)
 
+        log(f"  concurrent search: {levels} clients x {duration}s, unfiltered")
         sampler.set("query_concurrent")
         res["concurrent"] = concurrent_search(engine_name, quant, queries, levels, duration)
 
         search = eng.searcher()
         res["ready_after_concurrent"] = eng.ready_state(n)
         res["serial"], res["plans"] = {}, {}
+        log(f"  serial search: {len(queries)} queries x {runs} runs per query set")
         for p in (None, *PERCENTS):
             key = "unfiltered" if p is None else f"label_lt{p}"
             sampler.set(f"query_{key}")
-            res["serial"][key] = serial_search(search, queries, gt[p], p, runs)
+            res["serial"][key] = serial_search(search, queries, gt[p], p, runs, key)
             res["plans"][key] = eng.plan(queries[0], p)
             last = res["serial"][key][-1]
             print(f"    {key:>12}: recall@100 {last['recall_at_100']:.4f}  avg {last['avg_ms']:.2f}  "
@@ -611,8 +658,8 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
     finally:
         sampler.stop()
         res["memory"] = sampler.summary()
-        try:  # leave nothing behind for the next restart to reload (--reuse keeps the table)
-            if not reuse:
+        try:  # leave nothing behind for the next restart to reload (reuse/share-table keeps the table)
+            if reuse is None:
                 eng.drop()
         except Exception as e:
             print(f"  cleanup failed: {e}", flush=True)
@@ -622,7 +669,7 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("engine", choices=ENGINES)
-    ap.add_argument("size", choices=SIZES)
+    ap.add_argument("size", help="e.g. 1k, 10k, 100k, 500k, 1m (1m = all 975K vectors)")
     ap.add_argument("--cases", default=",".join(CASES))
     ap.add_argument("--builds", type=int, default=1)
     ap.add_argument("--first-build", type=int, default=0)
@@ -631,26 +678,44 @@ def main():
     ap.add_argument("--conc-duration", type=int, default=30)  # VectorDBBench CONCURRENCY_DURATION
     ap.add_argument("--queries", type=int, default=None, help="use only the first N test queries")
     ap.add_argument("--reuse", nargs=2, type=float, metavar=("UPLOAD_S", "INDEX_BUILD_S"),
-                    help="pgvector: reuse the loaded table across cases; times of the build that loaded it")
+                    help="pgvector: reuse an already loaded table; times of the build that loaded it")
+    ap.add_argument("--share-table", action="store_true",
+                    help="pgvector: load the table once in the first case and reuse it for the others "
+                         "(valid because a pgvector HNSW index does not depend on the btree)")
     a = ap.parse_args()
+    try:
+        size, n = parse(a.size)
+    except ValueError as e:
+        ap.error(str(e))
     reuse = {"upload_s": a.reuse[0], "index_build_s": a.reuse[1]} if a.reuse else None
-    if reuse and a.engine != "pgvector":
-        ap.error("--reuse is only valid for pgvector (Qdrant's HNSW depends on the case)")
+    if (reuse or a.share_table) and a.engine != "pgvector":
+        ap.error("--reuse/--share-table are only valid for pgvector (Qdrant's HNSW depends on the case)")
 
-    data = load_dataset(a.size, a.queries)
+    log(f"loading dataset {dataset_dir(n)} ({n:,} vectors)")
+    data = load_dataset(n, a.queries)
     docker = Docker(os.environ["DB_COMPOSE_PROJECT"], os.environ["DB_SERVICE"])
     levels = [int(x) for x in a.concurrency.split(",") if x]
-    out_dir = ROOT / "results" / "bench" / a.engine / a.size
+    out_dir = ROOT / "results" / "bench" / a.engine / size
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    for case in a.cases.split(","):
+    cases = a.cases.split(",")
+    for ci, case in enumerate(cases, 1):
         for b in range(a.first_build, a.first_build + a.builds):
-            if (out_dir / f"{case}_b{b}.json").exists():  # resume an interrupted run
-                print(f"{a.engine} {a.size} {case} build {b}: done, skipping", flush=True)
+            out = out_dir / f"{case}_b{b}.json"
+            if out.exists():  # resume an interrupted run
+                log(f"{a.engine} {size} {case} build {b}: already done, skipping")
                 continue
-            print(f"{a.engine} {a.size} {case} build {b}", flush=True)
-            res = run_build(a.engine, a.size, case, b, a.runs, levels, a.conc_duration, data, docker, reuse)
-            (out_dir / f"{case}_b{b}.json").write_text(json.dumps(res, indent=1))
+            case_reuse = reuse
+            if a.share_table and not reuse:
+                ref = out_dir / f"{cases[0]}_b{b}.json"
+                case_reuse = ({k: json.loads(ref.read_text())[k] for k in ("upload_s", "index_build_s")}
+                              if case != cases[0] and ref.exists() else {})
+            log(f"===== {a.engine} {size} case {ci}/{len(cases)}: {case} (build {b}) =====")
+            t = time.perf_counter()
+            res = run_build(a.engine, size, case, b, a.runs, levels, a.conc_duration, data, docker, case_reuse)
+            out.write_text(json.dumps(res, indent=1))
+            log(f"===== {a.engine} {size} {case} done in {(time.perf_counter() - t) / 60:.1f} min -> "
+                f"{out.relative_to(ROOT)} =====")
 
 
 if __name__ == "__main__":

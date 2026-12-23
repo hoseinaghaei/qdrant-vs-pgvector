@@ -10,7 +10,7 @@ Input  (datasets/<name>/): orig_ids.npy, test.parquet + datasets/raw/vectors.npy
 Output (datasets/<name>/): labels.npy (id -> label),
                            neighbors_label_lt{p}.parquet (id, neighbors_id)
 
-usage: python scripts/make_filters.py [subset names...]   (default: all in SIZES)
+usage: python scripts/make_filters.py [sizes...]   e.g. 10k 500k 1m   (default: 1k 10k 100k 500k)
 """
 import sys
 import time
@@ -20,7 +20,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from make_subsets import CHUNK, K, OUT, RAW, SEED, SIZES
+from make_subsets import CHUNK, K, OUT, RAW, SEED
+from sizes import DEFAULT, dataset_dir, parse
 
 PERCENTS = (1, 10, 50, 90)
 
@@ -57,7 +58,7 @@ def filtered_ground_truth(queries, vectors, rows, labels):
 
 def main():
     vectors = np.load(RAW / "vectors.npy", mmap_mode="r")
-    for name in sys.argv[1:] or SIZES:
+    for name in (dataset_dir(n) for n in sorted({parse(t)[1] for t in sys.argv[1:] or DEFAULT})):
         t0 = time.time()
         d = OUT / name
         rows = np.load(d / "orig_ids.npy")

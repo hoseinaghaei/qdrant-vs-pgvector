@@ -9,6 +9,44 @@ The goal is to measure how each one scales from 1K to 500K vectors (linear or wo
 
 **Everything runs in Docker.** Nothing is installed on the host apart from Docker itself.
 
+## Quick start: one command
+
+The only requirement is Docker (Docker Desktop with ≥ 10 GB RAM and 8 CPUs). Everything else runs in containers.
+
+```bash
+./run_benchmark.sh 10k 100k        # any of: 1k 10k 100k 500k 1m (1m = all 975K vectors)
+./run_benchmark.sh --help          # all options
+```
+
+**What the script does:**
+1. Checks Docker, memory and disk.
+2. Builds the benchmark image if it is missing.
+3. Checks the data. It downloads the raw dataset (5.1 GB) if missing, and builds each size's subset, exact ground truth and filter labels.
+4. Runs **Qdrant, then pgvector**, four cases each, following VectorDBBench's flow.
+5. Writes the report.
+
+**While it runs**, it prints timestamped progress for every stage: upload %, index build, each query run with recall and latency, and a summary table after each database. Everything is also saved to `logs/run_benchmark_<date>.log`. If it is interrupted, rerun the same command; finished cases are skipped.
+
+**Results** go to `results/bench/summary.html`.
+
+**Rough durations on an M1 laptop**, both databases, all four cases:
+
+| Size | Time |
+|---|---|
+| 1K | ~20 min |
+| 10K | ~30 min |
+| 100K | ~2 h |
+| 500K | ~10 h |
+| 1M | more than a day |
+
+**Useful options:**
+- `--runs 4` and `--queries 1000`: query repetitions and how many test queries.
+- `--cases full,bq_pidx`: run only some cases.
+- `--engines qdrant`: run only one database.
+- `--vdbb`: also run VectorDBBench itself as a cross-check.
+- `--fresh`: redo sizes that were already run.
+- `-y`: don't ask before downloading or before long runs.
+
 ## Results
 
 - **[docs/benchmark-comparison.md](docs/benchmark-comparison.md):** the written comparison (findings, tables, where each engine is good or bad, caveats). Section 13 lists the full execution details: machine, Docker, database and client configuration, run parameters per size, how each metric is measured, timeline and commands.
@@ -170,7 +208,8 @@ pg down
 docker-compose.qdrant.yml    Qdrant stack
 docker-compose.pgvector.yml  PostgreSQL + pgvector stack
 docker/                      bench image, shared bench service, Postgres init
-docs/                        study guides (synced from the shared Claude doc)
+run_benchmark.sh             one-command entry point (checks, data, both engines, report)
+docs/                        study guide and the benchmark comparison
 scripts/                     download, subsets, filters, bench.py, summarize.py, runners
 results/bench/               our benchmark: per-build JSONs, summary.md, CSVs, charts/
 results/<Engine>/            VectorDBBench result JSONs

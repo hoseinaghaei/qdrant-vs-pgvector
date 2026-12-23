@@ -22,3 +22,5 @@ __pycache__/
 .idea/
 .vscode/
 logs/run_all.log
+logs/run_benchmark_*.log
+logs/vdbb_crosscheck.log
