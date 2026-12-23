@@ -65,13 +65,14 @@ CASES = {
 
 # ---------------------------------------------------------------- data
 
-def load_dataset(size):
+def load_dataset(size, n_queries=None):
+    """n_queries: use only the first N test queries (and their ground truth)."""
     d = ROOT / "datasets" / f"dbpedia_openai_{size}"
     test = pq.read_table(d / "test.parquet")
-    queries = np.stack(test.column("emb").to_numpy(zero_copy_only=False)).astype(np.float32)
-    gt = {None: pq.read_table(d / "neighbors.parquet").column("neighbors_id").to_pylist()}
+    queries = np.stack(test.column("emb").to_numpy(zero_copy_only=False)).astype(np.float32)[:n_queries]
+    gt = {None: pq.read_table(d / "neighbors.parquet").column("neighbors_id").to_pylist()[:n_queries]}
     for p in PERCENTS:
-        gt[p] = pq.read_table(d / f"neighbors_label_lt{p}.parquet").column("neighbors_id").to_pylist()
+        gt[p] = pq.read_table(d / f"neighbors_label_lt{p}.parquet").column("neighbors_id").to_pylist()[:n_queries]
     return d / "train.parquet", np.load(d / "labels.npy"), queries, gt
 
 
@@ -398,6 +399,29 @@ class PgvectorEngine:
     def drop(self):
         self.conn.execute("DROP TABLE IF EXISTS items")
 
+    # --reuse (pgvector only): the upload is identical in every case and a pgvector
+    # HNSW index does not depend on the btree, so cases can share one loaded table.
+    def table_rows(self):
+        if not self.conn.execute("SELECT to_regclass('items')").fetchone()[0]:
+            return 0
+        return self.conn.execute("SELECT count(*) FROM items").fetchone()[0]
+
+    def hnsw_matches(self):
+        """True if items_hnsw_idx exists, is valid and indexes this case's expression."""
+        row = self.conn.execute(
+            "SELECT pg_get_indexdef(i.indexrelid), i.indisvalid FROM pg_index i "
+            "WHERE i.indexrelid = to_regclass('items_hnsw_idx')").fetchone()
+        if not row or not row[1]:
+            return False
+        kind = "binary_quantize" if self.quant == "bq" else "halfvec" if self.quant == "sq" else "vector_cosine_ops"
+        return kind in row[0] and (self.quant is not None or "halfvec" not in row[0])
+
+    def drop_indexes(self, hnsw, btree):
+        if hnsw:
+            self.conn.execute("DROP INDEX IF EXISTS items_hnsw_idx")
+        if btree:
+            self.conn.execute("DROP INDEX IF EXISTS items_label_idx")
+
     def ready_state(self, n):
         rows, valid = self.conn.execute(
             "SELECT (SELECT count(*) FROM items), "
@@ -511,7 +535,7 @@ def serial_search(search, queries, gt, p, runs):
 
 # ---------------------------------------------------------------- driver
 
-def run_build(engine_name, size, case, build, runs, levels, duration, data, docker):
+def run_build(engine_name, size, case, build, runs, levels, duration, data, docker, reuse=None):
     quant, pidx = CASES[case]
     train, labels, queries, gt = data
     n = SIZES[size]
@@ -525,14 +549,23 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
            "quantization": quant, "payload_index": pidx,
            "params": {"m": M, "ef_construct": EF_CONSTRUCTION, "ef_search": EF_SEARCH, "k": K,
                       "oversampling": OVERSAMPLING if quant else None, "insert_batch": BATCH,
-                      "storage": "on disk, cached in RAM by the OS page cache (Qdrant memory=cached on all components)"}}
+                      "storage": "on disk, cached in RAM by the OS page cache (Qdrant memory=cached on all components)"},
+           "queries": len(queries), "runs": runs}
+    reused = bool(reuse) and eng.table_rows() == n
     try:
-        eng.create()
+        if reused:
+            # Same table as the reference build; its upload (and, if the HNSW index is
+            # kept, its build) time comes from that build's log line.
+            res["reused"] = reuse
+            res["upload_s"] = reuse["upload_s"]
+            eng.drop_indexes(hnsw=not eng.hnsw_matches(), btree=True)
+        else:
+            eng.create()
 
-        sampler.set("upload")
-        t = time.perf_counter()
-        eng.upload(iter_batches(train, labels))
-        res["upload_s"] = time.perf_counter() - t
+            sampler.set("upload")
+            t = time.perf_counter()
+            eng.upload(iter_batches(train, labels))
+            res["upload_s"] = time.perf_counter() - t
 
         if pidx:
             sampler.set("payload_index")
@@ -540,10 +573,13 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
             eng.payload_index()
             res["payload_index_s"] = time.perf_counter() - t
 
-        sampler.set("index_build")
-        t = time.perf_counter()
-        res["index_info"] = eng.build_index(n)
-        res["index_build_s"] = res["index_info"].pop("elapsed_s", time.perf_counter() - t)
+        if reused and eng.hnsw_matches():
+            res["index_info"], res["index_build_s"] = {"reused": True}, reuse["index_build_s"]
+        else:
+            sampler.set("index_build")
+            t = time.perf_counter()
+            res["index_info"] = eng.build_index(n)
+            res["index_build_s"] = res["index_info"].pop("elapsed_s", time.perf_counter() - t)
 
         sampler.set("settle")
         t = time.perf_counter()
@@ -575,8 +611,9 @@ def run_build(engine_name, size, case, build, runs, levels, duration, data, dock
     finally:
         sampler.stop()
         res["memory"] = sampler.summary()
-        try:  # leave nothing behind for the next restart to reload
-            eng.drop()
+        try:  # leave nothing behind for the next restart to reload (--reuse keeps the table)
+            if not reuse:
+                eng.drop()
         except Exception as e:
             print(f"  cleanup failed: {e}", flush=True)
     return res
@@ -592,9 +629,15 @@ def main():
     ap.add_argument("--runs", type=int, default=4)
     ap.add_argument("--concurrency", default=os.environ.get("NUM_CONCURRENCY", "1,5,10,20"))
     ap.add_argument("--conc-duration", type=int, default=30)  # VectorDBBench CONCURRENCY_DURATION
+    ap.add_argument("--queries", type=int, default=None, help="use only the first N test queries")
+    ap.add_argument("--reuse", nargs=2, type=float, metavar=("UPLOAD_S", "INDEX_BUILD_S"),
+                    help="pgvector: reuse the loaded table across cases; times of the build that loaded it")
     a = ap.parse_args()
+    reuse = {"upload_s": a.reuse[0], "index_build_s": a.reuse[1]} if a.reuse else None
+    if reuse and a.engine != "pgvector":
+        ap.error("--reuse is only valid for pgvector (Qdrant's HNSW depends on the case)")
 
-    data = load_dataset(a.size)
+    data = load_dataset(a.size, a.queries)
     docker = Docker(os.environ["DB_COMPOSE_PROJECT"], os.environ["DB_SERVICE"])
     levels = [int(x) for x in a.concurrency.split(",") if x]
     out_dir = ROOT / "results" / "bench" / a.engine / a.size
@@ -606,7 +649,7 @@ def main():
                 print(f"{a.engine} {a.size} {case} build {b}: done, skipping", flush=True)
                 continue
             print(f"{a.engine} {a.size} {case} build {b}", flush=True)
-            res = run_build(a.engine, a.size, case, b, a.runs, levels, a.conc_duration, data, docker)
+            res = run_build(a.engine, a.size, case, b, a.runs, levels, a.conc_duration, data, docker, reuse)
             (out_dir / f"{case}_b{b}.json").write_text(json.dumps(res, indent=1))
 
 

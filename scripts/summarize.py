@@ -52,7 +52,9 @@ def mean(xs):
 def tables(data):
     build, query, conc = [], [], []
     for (eng, size, case), builds in sorted(data.items()):
-        key = {"engine": eng, "size": size, "n": SIZES[size], "case": case, "builds_kept": len(builds)}
+        key = {"engine": eng, "size": size, "n": SIZES[size], "case": case, "builds_kept": len(builds),
+               "queries": builds[0].get("queries", 1000), "runs": builds[0].get("runs", 4),
+               "reused_table": bool(builds[0].get("reused"))}
         row = key | {m: mean([b.get(m) for b in builds])
                      for m in ("upload_s", "payload_index_s", "index_build_s", "settle_s", "load_s")}
         row["fully_indexed_all"] = all(b.get("ready", {}).get("fully_indexed") for b in builds)
@@ -260,11 +262,12 @@ def markdown(build, query, conc):
         if b.empty:
             continue
         out += [f"## {s} ({SIZES[s]:,} vectors)", "", "### Load, disk and memory", "",
-                "| Engine | Case | Builds | Upload s | Payload idx s | HNSW build s | Total load s | Payload idx MB "
+                "| Engine | Case | Queries × runs | Reused table | Upload s | Payload idx s | HNSW build s | Total load s | Payload idx MB "
                 "| HNSW idx MB | Quantized MB | Disk total MB | Mem peak upload | Mem peak build | Mem peak query |",
-                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for _, r in b.sort_values(["case", "engine"]).iterrows():
-            out.append(f"| {r.engine} | {r.case} | {r.builds_kept} | {fmt(r.upload_s)} | {fmt(r.payload_index_s)} | "
+            out.append(f"| {r.engine} | {r.case} | {r.queries} × {r.runs} | {'yes' if r.reused_table else ''} | "
+                       f"{fmt(r.upload_s)} | {fmt(r.payload_index_s)} | "
                        f"{fmt(r.index_build_s)} | {fmt(r.load_s)} | {fmt(r.disk_payload_index_mb)} | "
                        f"{fmt(r.disk_vector_index_mb)} | {fmt(r.disk_quantized_mb)} | {fmt(r.disk_total_mb)} | "
                        f"{fmt(r.mem_upload_peak_mb, 0)} | {fmt(r.mem_index_build_peak_mb, 0)} | "
@@ -315,10 +318,12 @@ def html(build, query, conc):
             continue
         parts.append(f"<h2>{s} — {SIZES[s]:,} vectors</h2><h3>Load, disk and memory</h3>")
         parts.append(table(b.sort_values(["case", "engine"]),
-                           ["engine", "case", "upload_s", "payload_index_s", "index_build_s", "settle_s", "load_s",
+                           ["engine", "case", "queries", "runs", "reused_table", "upload_s", "payload_index_s",
+                            "index_build_s", "settle_s", "load_s",
                             "disk_payload_index_mb", "disk_vector_index_mb", "disk_quantized_mb", "disk_total_mb",
                             "mem_upload_peak_mb", "mem_index_build_peak_mb", "mem_query_unfiltered_peak_mb"],
-                           ["engine", "case", "upload s", "payload idx s", "HNSW build s", "settle s", "total load s",
+                           ["engine", "case", "queries", "runs", "reused table", "upload s", "payload idx s",
+                            "HNSW build s", "settle s", "total load s",
                             "payload idx MB", "HNSW idx MB", "quantized MB", "disk total MB",
                             "mem peak upload MB", "mem peak build MB", "mem peak query MB"], 2))
         parts.append("<h3>Serial search (k = 100)</h3>")
