@@ -14,6 +14,7 @@ The goal is to measure how each one scales from 1K to 500K vectors (linear or wo
 - **[docs/benchmark-comparison.md](docs/benchmark-comparison.md):** the written comparison (findings, tables, where each engine is good or bad, caveats).
 - **`results/bench/summary.html`** (open locally) and **[summary.md](results/bench/summary.md):** every number, with charts in `results/bench/charts/`.
 - **Raw data:** `results/bench/<engine>/<size>/<case>_b0.json`, one file per build.
+- **VectorDBBench cross-check (1K–100K):** [results/vdbb_crosscheck.md](results/vdbb_crosscheck.md), from `scripts/vdbb_compare.py`. Recall agrees with ours to within 0.002.
 
 ## Benchmark method
 

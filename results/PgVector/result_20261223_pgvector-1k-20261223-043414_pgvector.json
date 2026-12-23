@@ -1,0 +1,165 @@
+{
+  "run_id": "e2706dac274e4945a5a0b47198c58e54",
+  "task_label": "pgvector-1k-20261223-043414",
+  "results": [
+    {
+      "metrics": {
+        "max_load_count": 0,
+        "insert_duration": 2.089,
+        "optimize_duration": 0.7497,
+        "load_duration": 2.8387,
+        "qps": 2727.8498,
+        "serial_latency_p99": 0.0018,
+        "serial_latency_p95": 0.0013,
+        "serial_latency_p50": 0.001,
+        "recall": 1.0,
+        "recall_at": {
+          "100": 1.0
+        },
+        "ndcg": 1.0,
+        "mrr": 0.0,
+        "conc_num_list": [
+          1,
+          5,
+          10,
+          20
+        ],
+        "conc_qps_list": [
+          987.1185,
+          2344.6474,
+          2727.8498,
+          2725.6899
+        ],
+        "conc_latency_p99_list": [
+          0.0013944038405315944,
+          0.01681972841375681,
+          0.04265994613990188,
+          0.05168555499985816
+        ],
+        "conc_latency_p95_list": [
+          0.00108376659482019,
+          0.004608226700293011,
+          0.008353481354060884,
+          0.03909190799895441
+        ],
+        "conc_latency_p50_list": [
+          0.000992332999885548,
+          0.0012984585009689908,
+          0.0017463125004724134,
+          0.003260957993916236
+        ],
+        "conc_latency_avg_list": [
+          0.0010098093097904038,
+          0.0020988022412456032,
+          0.0036283549941771853,
+          0.007180194299750881
+        ],
+        "payload_profile": "ids_only",
+        "payload_estimated_bytes_per_query": 2000,
+        "inserted_count": 1000,
+        "insert_rows_per_second": 0.0,
+        "insert_completion_seconds": 0.0,
+        "searchable_after_insert_seconds": 0.0,
+        "indexed_after_searchable_seconds": 0.0,
+        "additional_parameters": {
+          "insert_batch_size": 100,
+          "load_concurrency": 0,
+          "ground_truth": {
+            "file": "neighbors.parquet",
+            "query_count": 1000,
+            "width": 100
+          }
+        },
+        "st_ideal_insert_duration": 0,
+        "st_search_stage_list": [],
+        "st_search_time_list": [],
+        "st_max_qps_list_list": [],
+        "st_recall_list": [],
+        "st_ndcg_list": [],
+        "st_serial_latency_p99_list": [],
+        "st_serial_latency_p95_list": [],
+        "st_conc_failed_rate_list": [],
+        "st_conc_num_list_list": [],
+        "st_conc_qps_list_list": [],
+        "st_conc_latency_p99_list_list": [],
+        "st_conc_latency_p95_list_list": [],
+        "st_conc_latency_avg_list_list": []
+      },
+      "task_config": {
+        "db": "PgVector",
+        "db_config": {
+          "db_label": "pgvector-1k",
+          "version": "",
+          "note": "",
+          "user_name": "**********",
+          "password": "**********",
+          "host": "pgvector",
+          "port": 5432,
+          "db_name": "vectordb",
+          "table_name": "vdbbench_table_test"
+        },
+        "db_case_config": {
+          "metric_type": "COSINE",
+          "create_index_before_load": false,
+          "create_index_after_load": true,
+          "iterative_scan": "relaxed_order",
+          "m": 16,
+          "ef_construction": 200,
+          "ef_search": 128,
+          "index": "hnsw",
+          "maintenance_work_mem": null,
+          "max_parallel_workers": null,
+          "quantization_type": "vector",
+          "table_quantization_type": "vector",
+          "reranking": false,
+          "quantized_fetch_limit": null,
+          "reranking_metric": "COSINE"
+        },
+        "case_config": {
+          "case_id": 101,
+          "custom_case": {
+            "name": "dbpedia_openai_1k",
+            "description": "This is a customized dataset.",
+            "load_timeout": 36000,
+            "optimize_timeout": 36000,
+            "dataset_config": {
+              "name": "dbpedia_openai",
+              "dir": "\/work\/datasets\/dbpedia_openai_1k",
+              "size": "1000",
+              "dim": "1536",
+              "metric_type": "COSINE",
+              "file_count": "1",
+              "use_shuffled": false,
+              "with_gt": true
+            }
+          },
+          "payload_profile": "ids_only",
+          "k": 100,
+          "concurrency_search_config": {
+            "num_concurrency": [
+              1,
+              5,
+              10,
+              20
+            ],
+            "concurrency_duration": 30,
+            "concurrency_timeout": 3600,
+            "serial_cooldown": 0.0
+          }
+        },
+        "stages": [
+          "drop_old",
+          "load",
+          "search_serial",
+          "search_concurrent"
+        ],
+        "load_concurrency": 0,
+        "insert_batch_size": 100
+      },
+      "label": ":)",
+      "dataset_metadata": null
+    }
+  ],
+  "file_fmt": "result_{}_{}_{}.json",
+  "timestamp": 1797984000.0
+}

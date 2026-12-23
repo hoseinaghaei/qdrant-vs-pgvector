@@ -1,0 +1,150 @@
+{
+  "run_id": "37e152ec3cfb46aa8c2aa8e1f45eb612",
+  "task_label": "qdrant-1k-20261223-042940",
+  "results": [
+    {
+      "metrics": {
+        "max_load_count": 0,
+        "insert_duration": 16.3206,
+        "optimize_duration": 5.0774,
+        "load_duration": 21.398,
+        "qps": 1214.5851,
+        "serial_latency_p99": 0.0145,
+        "serial_latency_p95": 0.0079,
+        "serial_latency_p50": 0.0037,
+        "recall": 1.0,
+        "recall_at": {
+          "100": 1.0
+        },
+        "ndcg": 1.0,
+        "mrr": 0.0,
+        "conc_num_list": [
+          1,
+          5,
+          10,
+          20
+        ],
+        "conc_qps_list": [
+          271.0366,
+          1030.3852,
+          1214.5851,
+          716.6436
+        ],
+        "conc_latency_p99_list": [
+          0.005840937868633774,
+          0.007989206748025019,
+          0.015958144404430646,
+          0.05606346272121299
+        ],
+        "conc_latency_p95_list": [
+          0.004319924696028465,
+          0.006328477449642378,
+          0.012122833253670251,
+          0.03325013309658971
+        ],
+        "conc_latency_p50_list": [
+          0.0035007084989047144,
+          0.004681416998209897,
+          0.007475770500604995,
+          0.014108750001469161
+        ],
+        "conc_latency_avg_list": [
+          0.0036746539115519858,
+          0.004819625220081954,
+          0.008042015236023069,
+          0.02495868643439091
+        ],
+        "payload_profile": "ids_only",
+        "payload_estimated_bytes_per_query": 2000,
+        "inserted_count": 1000,
+        "insert_rows_per_second": 0.0,
+        "insert_completion_seconds": 0.0,
+        "searchable_after_insert_seconds": 0.0,
+        "indexed_after_searchable_seconds": 0.0,
+        "additional_parameters": {
+          "insert_batch_size": 100,
+          "load_concurrency": 0,
+          "ground_truth": {
+            "file": "neighbors.parquet",
+            "query_count": 1000,
+            "width": 100
+          }
+        },
+        "st_ideal_insert_duration": 0,
+        "st_search_stage_list": [],
+        "st_search_time_list": [],
+        "st_max_qps_list_list": [],
+        "st_recall_list": [],
+        "st_ndcg_list": [],
+        "st_serial_latency_p99_list": [],
+        "st_serial_latency_p95_list": [],
+        "st_conc_failed_rate_list": [],
+        "st_conc_num_list_list": [],
+        "st_conc_qps_list_list": [],
+        "st_conc_latency_p99_list_list": [],
+        "st_conc_latency_p95_list_list": [],
+        "st_conc_latency_avg_list_list": []
+      },
+      "task_config": {
+        "db": "QdrantLocal",
+        "db_config": {
+          "db_label": "",
+          "version": "",
+          "note": "",
+          "url": "**********"
+        },
+        "db_case_config": {
+          "metric_type": "COSINE",
+          "m": 16,
+          "ef_construct": 200,
+          "hnsw_ef": 128,
+          "on_disk": false
+        },
+        "case_config": {
+          "case_id": 101,
+          "custom_case": {
+            "name": "dbpedia_openai_1k",
+            "description": "This is a customized dataset.",
+            "load_timeout": 36000,
+            "optimize_timeout": 36000,
+            "dataset_config": {
+              "name": "dbpedia_openai",
+              "dir": "\/work\/datasets\/dbpedia_openai_1k",
+              "size": "1000",
+              "dim": "1536",
+              "metric_type": "COSINE",
+              "file_count": "1",
+              "use_shuffled": false,
+              "with_gt": true
+            }
+          },
+          "payload_profile": "ids_only",
+          "k": 100,
+          "concurrency_search_config": {
+            "num_concurrency": [
+              1,
+              5,
+              10,
+              20
+            ],
+            "concurrency_duration": 30,
+            "concurrency_timeout": 3600,
+            "serial_cooldown": 0.0
+          }
+        },
+        "stages": [
+          "drop_old",
+          "load",
+          "search_serial",
+          "search_concurrent"
+        ],
+        "load_concurrency": 0,
+        "insert_batch_size": 100
+      },
+      "label": ":)",
+      "dataset_metadata": null
+    }
+  ],
+  "file_fmt": "result_{}_{}_{}.json",
+  "timestamp": 1797984000.0
+}
